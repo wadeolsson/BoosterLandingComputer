@@ -24,6 +24,8 @@ namespace BoosterLandingComputer
         public double MassTonnes;
         public double GravityAccel;
         public double MaxThrustAccel;
+        public double RemainingBurnSeconds;
+        public double RequiredBurnSeconds;
     }
 
     // Writes one CSV file per computer run to GameData/BoosterLandingComputer/FlightLogs,
@@ -49,7 +51,8 @@ namespace BoosterLandingComputer
             writer = new StreamWriter(Path.Combine(logDir, fileName), false);
             writer.WriteLine("ut,missionTime,phase,latitude,longitude,altitude,heightFromTerrain,verticalSpeed," +
                               "horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance," +
-                              "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel");
+                              "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
+                              "remainingBurnSeconds,requiredBurnSeconds");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -66,8 +69,19 @@ namespace BoosterLandingComputer
                 s.SurfaceSpeed.ToString("F2"), s.Throttle.ToString("F2"), s.CurrentMissDistance.ToString("F1"),
                 s.PredictedMissDistance.ToString("F1"), s.AngularVelocity.ToString("F3"),
                 s.DynamicPressureKpa.ToString("F3"), s.MassTonnes.ToString("F3"),
-                s.GravityAccel.ToString("F3"), s.MaxThrustAccel.ToString("F3")));
+                s.GravityAccel.ToString("F3"), s.MaxThrustAccel.ToString("F3"),
+                Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds)));
             writer.Flush();
+        }
+
+        // A stop the engines cannot pay for at any throttle is a legitimate reading, but
+        // infinity has no useful CSV spelling (and localises to a symbol some parsers choke
+        // on), so it is written as -1 -- out of range for a real duration, unambiguous to plot.
+        private static string Csv(double seconds)
+        {
+            return double.IsInfinity(seconds) || double.IsNaN(seconds)
+                ? "-1"
+                : seconds.ToString("F2");
         }
 
         public void Close()

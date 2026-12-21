@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 
@@ -30,6 +31,9 @@ namespace BoosterLandingComputer
         [KSPField(guiActive = true, guiName = "BLC Phase")]
         public string phaseReadout = "Idle";
 
+        [KSPField(guiActive = true, guiName = "BLC Propellant")]
+        public string propellantReadout = "--";
+
         private Phase phase = Phase.Idle;
         private Phase lastPhase = Phase.Idle;
         private double boostbackStartTime;
@@ -41,6 +45,13 @@ namespace BoosterLandingComputer
         private Vector3d filteredDirection = Vector3d.zero;
         private float lastCommandedThrottle = 0f;
         private readonly FlightLogger logger = new FlightLogger();
+
+        // Propellant margin, recomputed once per tick and shared by the guidance phases,
+        // the part's right-click readout and the telemetry log.
+        private double remainingBurnSeconds;
+        private double requiredBurnSeconds;
+        private bool lowPropellantWarned;
+        private bool thrustStarvationWarned;
 
         // Continuously measured (not assumed) horizontal drag deceleration, sampled whenever
         // the engine is idle so thrust can't contaminate it. Self-calibrates to whatever this
@@ -127,6 +138,14 @@ namespace BoosterLandingComputer
         private const double TouchdownVerticalSpeed = 0.5;
         private const double TouchdownHeight = 5.0;
 
+        // Propellant margin. The burn the solver is about to commit to is only real if there
+        // is propellant to pay for it, so the two numbers are compared directly: seconds of
+        // burn left in the tanks against seconds of burn the stop requires. The factor is the
+        // margin demanded on top of a nominal stop, covering tilt cosine loss, throttle rate
+        // limiting and the fact that the required figure assumes a perfectly efficient burn.
+        private const double PropellantMarginSafetyFactor = 1.25;
+        private const double StandardGravity = 9.80665;
+
         [KSPEvent(guiActive = true, guiName = "Start Computer")]
         public void StartComputer()
         {
@@ -135,6 +154,8 @@ namespace BoosterLandingComputer
             phase = Phase.Boostback;
             lastPhase = Phase.Idle;
             boostbackStartTime = Planetarium.GetUniversalTime();
+            lowPropellantWarned = false;
+            thrustStarvationWarned = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -197,6 +218,10 @@ namespace BoosterLandingComputer
             try
             {
                 bool enteringPhase = phase != lastPhase;
+
+                // Once per tick, ahead of the phases, so every phase and the telemetry log see
+                // the same figures rather than each recomputing its own.
+                UpdatePropellantMargin(EstimateMaxThrustAccel());
 
                 switch (phase)
                 {
@@ -270,7 +295,9 @@ namespace BoosterLandingComputer
                 DynamicPressureKpa = vessel.dynamicPressurekPa,
                 MassTonnes = vessel.GetTotalMass(),
                 GravityAccel = vessel.graviticAcceleration.magnitude,
-                MaxThrustAccel = EstimateMaxThrustAccel()
+                MaxThrustAccel = EstimateMaxThrustAccel(),
+                RemainingBurnSeconds = remainingBurnSeconds,
+                RequiredBurnSeconds = requiredBurnSeconds
             });
         }
 
@@ -638,14 +665,150 @@ namespace BoosterLandingComputer
                 : vessel.altitude;
         }
 
+        // An engine that has run its tanks dry still reports its full maxThrust -- that number
+        // describes the hardware, not whether there is anything left to burn. Selecting on
+        // EngineIgnited alone therefore credited the vehicle with thrust it could not produce,
+        // and every consumer of EstimateMaxThrustAccel() inherited the lie: the suicide-burn
+        // solver divided a required deceleration by an authority that did not exist and
+        // commanded a throttle that moved nothing. Flight 20260624_155709 is that failure in
+        // full -- mass frozen at the 6.375t dry figure from T+2.4s while commanded throttle
+        // climbed 0.12 -> 0.94 and vertical speed ran -5 -> -28 m/s into the ground.
+        // flameout is the engine's own report that it is starved, so excluding those engines
+        // makes the estimate describe thrust actually available this tick. With every engine
+        // dry the estimate goes to zero, and the phases' existing "maxThrustAccel > 0" guards
+        // stop commanding a throttle that cannot be honoured.
+        private List<ModuleEngines> ActiveEngines()
+        {
+            return vessel.FindPartModulesImplementing<ModuleEngines>()
+                .Where(e => e.EngineIgnited && !e.flameout && e.maxThrust > 0f)
+                .ToList();
+        }
+
         private double EstimateMaxThrustAccel()
         {
-            float maxThrustKn = vessel.FindPartModulesImplementing<ModuleEngines>()
-                .Where(e => e.EngineIgnited)
-                .Sum(e => e.maxThrust * (e.thrustPercentage / 100f));
+            float maxThrustKn = ActiveEngines().Sum(e => e.maxThrust * (e.thrustPercentage / 100f));
 
             float massTonnes = vessel.GetTotalMass();
             return massTonnes > 0f ? maxThrustKn / massTonnes : 0.0;
+        }
+
+        // Excluding flamed-out engines keeps the computer honest, but only once the tanks are
+        // already empty -- by then the vehicle is seconds from the ground with nothing left to
+        // stop it. This is the predictive half: how long the engines could keep firing at full
+        // throttle, so the shortfall can be seen while there is still time to act on it.
+        //
+        // Units: thrust[kN] / (Isp[s] * g0[m/s^2]) is kN*s/m, and a kN is 1000 kg*m/s^2, so the
+        // quotient is tonnes/s. Dividing that by the mass of one unit of the mixture (sum of
+        // ratio * density) gives mixture units/s, and each propellant draws its ratio of that.
+        // Zero-density propellants (IntakeAir, ElectricCharge) carry no mass and would divide
+        // into a meaningless duration, so they are left out of the limiting comparison.
+        private double EstimateRemainingBurnSeconds()
+        {
+            var engines = ActiveEngines();
+            if (engines.Count == 0) return 0.0;
+
+            var demandPerResource = new Dictionary<int, double>();
+
+            foreach (var engine in engines)
+            {
+                double isp = engine.realIsp > 0f
+                    ? engine.realIsp
+                    : engine.atmosphereCurve.Evaluate((float)(vessel.staticPressurekPa / 101.325));
+                if (isp <= 0.0) continue;
+
+                double massFlowTonnesPerSecond =
+                    (engine.maxThrust * (engine.thrustPercentage / 100f)) / (isp * StandardGravity);
+
+                double massPerMixtureUnit = 0.0;
+                foreach (var propellant in engine.propellants)
+                {
+                    var definition = PartResourceLibrary.Instance.GetDefinition(propellant.id);
+                    if (definition != null) massPerMixtureUnit += propellant.ratio * definition.density;
+                }
+                if (massPerMixtureUnit <= 0.0) continue;
+
+                double mixtureUnitsPerSecond = massFlowTonnesPerSecond / massPerMixtureUnit;
+
+                foreach (var propellant in engine.propellants)
+                {
+                    var definition = PartResourceLibrary.Instance.GetDefinition(propellant.id);
+                    if (definition == null || definition.density <= 0f) continue;
+
+                    double demand = propellant.ratio * mixtureUnitsPerSecond;
+                    if (demand <= 0.0) continue;
+
+                    double running;
+                    demandPerResource.TryGetValue(propellant.id, out running);
+                    demandPerResource[propellant.id] = running + demand;
+                }
+            }
+
+            if (demandPerResource.Count == 0) return 0.0;
+
+            // Whichever propellant runs out first ends the burn, so the shortest duration wins.
+            double shortest = double.MaxValue;
+            foreach (var entry in demandPerResource)
+                shortest = Math.Min(shortest, AvailableResourceUnits(entry.Key) / entry.Value);
+
+            return shortest == double.MaxValue ? 0.0 : shortest;
+        }
+
+        private double AvailableResourceUnits(int resourceId)
+        {
+            double total = 0.0;
+            for (int i = 0; i < vessel.parts.Count; i++)
+            {
+                var resource = vessel.parts[i].Resources.Get(resourceId);
+                if (resource != null && resource.flowState) total += resource.amount;
+            }
+            return total;
+        }
+
+        // Seconds of burn the stop actually costs, from the current state: shed the whole
+        // surface velocity at the net deceleration thrust can produce once gravity has taken
+        // its cut. Infinite when thrust cannot even hold the vehicle up, which is the correct
+        // answer -- no amount of burn time stops it.
+        private double EstimateRequiredBurnSeconds(double maxThrustAccel)
+        {
+            double netDecel = maxThrustAccel - vessel.graviticAcceleration.magnitude;
+            if (netDecel <= 0.01) return double.PositiveInfinity;
+            return vessel.srfSpeed / netDecel;
+        }
+
+        private void UpdatePropellantMargin(double maxThrustAccel)
+        {
+            remainingBurnSeconds = EstimateRemainingBurnSeconds();
+            requiredBurnSeconds = EstimateRequiredBurnSeconds(maxThrustAccel);
+
+            if (maxThrustAccel <= 0.0)
+            {
+                propellantReadout = "NO THRUST";
+                if (!thrustStarvationWarned)
+                {
+                    thrustStarvationWarned = true;
+                    ScreenMessages.PostScreenMessage(
+                        "BLC: no thrust available -- engines dry or shut down.",
+                        8f, ScreenMessageStyle.UPPER_CENTER);
+                }
+                return;
+            }
+
+            bool underfunded = requiredBurnSeconds * PropellantMarginSafetyFactor > remainingBurnSeconds;
+
+            propellantReadout = double.IsInfinity(requiredBurnSeconds)
+                ? string.Format("{0:F1}s left / stop impossible", remainingBurnSeconds)
+                : string.Format("{0:F1}s left / {1:F1}s needed", remainingBurnSeconds, requiredBurnSeconds);
+
+            // Warn once rather than every tick: the pilot needs to know in time to stage, abort
+            // or stretch the descent, and a message repeating 50 times a second buries that.
+            if (underfunded && !lowPropellantWarned && phase != Phase.Idle && phase != Phase.Touchdown)
+            {
+                lowPropellantWarned = true;
+                ScreenMessages.PostScreenMessage(
+                    string.Format("BLC: landing burn underfunded -- {0:F1}s of propellant for a {1:F1}s stop.",
+                        remainingBurnSeconds, requiredBurnSeconds),
+                    8f, ScreenMessageStyle.UPPER_CENTER);
+            }
         }
 
         private static Vector3d SafeNormalized(Vector3d v)
