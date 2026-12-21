@@ -1,0 +1,707 @@
+using System;
+using System.Linq;
+using UnityEngine;
+
+namespace BoosterLandingComputer
+{
+    public class ModuleFlightComputer : PartModule
+    {
+        private enum Phase { Idle, Boostback, Coast, EntryBurn, LandingBurn, Touchdown }
+
+        // Boostback was committing full throttle the instant it decided to burn, regardless of
+        // whether HoldDirection had actually gotten the nose pointed there yet -- real impulse
+        // was going in a not-yet-correct direction during every reorientation. Splitting it into
+        // an explicit turn-then-burn sequence means thrust never fires until attitude error is
+        // small, matching how a real (especially a larger, slower-rotating) booster has to work.
+        private enum BoostbackStage { Reorient, Burn }
+
+        [KSPField(isPersistant = true)]
+        public bool computerActive = false;
+
+        [KSPField(isPersistant = true)]
+        public double targetLatitude = -0.0972;
+
+        [KSPField(isPersistant = true)]
+        public double targetLongitude = -74.5577;
+
+        [KSPField(isPersistant = true)]
+        public double targetAltitude = 70.0;
+
+        [KSPField(guiActive = true, guiName = "BLC Phase")]
+        public string phaseReadout = "Idle";
+
+        private Phase phase = Phase.Idle;
+        private Phase lastPhase = Phase.Idle;
+        private double boostbackStartTime;
+        private double bestBoostbackMiss = double.MaxValue;
+        private BoostbackStage boostbackStage = BoostbackStage.Reorient;
+        private Vector3d boostbackBurnDirection = Vector3d.zero;
+        private double boostbackLastReaimMissDistance = double.MaxValue;
+        private double boostbackBurnStartTime;
+        private Vector3d filteredDirection = Vector3d.zero;
+        private float lastCommandedThrottle = 0f;
+        private readonly FlightLogger logger = new FlightLogger();
+
+        // Continuously measured (not assumed) horizontal drag deceleration, sampled whenever
+        // the engine is idle so thrust can't contaminate it. Self-calibrates to whatever this
+        // specific vehicle's actual drag is, instead of guessing a fixed margin -- this is what
+        // lets the impact predictor's "aim point" correct itself in real time rather than
+        // committing to a one-shot calculation and hoping it holds.
+        private double estimatedHorizontalDragDecel = 0.0;
+        private double lastHorizontalSpeedForDrag = -1.0;
+        private double lastUtForDrag = -1.0;
+        private const double DragEstimateFilterAlpha = 0.2;
+
+        private const double MinSteerableSpeed = 0.5;
+        private const double DirectionFilterAlpha = 0.35;
+        private const float MaxThrottleChangePerTick = 0.08f;
+
+        // Boostback: closed-loop on predicted (vacuum-ballistic, no drag) impact point. Stops as
+        // soon as it's either close enough or no longer improving (rather than a blind time cap),
+        // and skips the burn entirely if already on course when entering the phase.
+        // Gain was 0.3 -- too weak to overcome a short (~3s), high-speed (~100 m/s) burn's
+        // dominant retrograde component, so missDistance measured *monotonically increasing* for
+        // the entire burn in every logged flight (e.g. 4664m -> 4831m). That made the "no longer
+        // improving" exit trigger within ~2.4s every time, before MinBoostbackSeconds even
+        // elapsed -- the burn was permanently pinned to its minimum duration, handing EntryBurn
+        // and LandingBurn thousands of meters of residual miss to absorb downstream. Boostback
+        // happens at high altitude with minimal dynamic pressure (~1 kPa in these flights), the
+        // safest point in the whole descent to tilt hard off retrograde -- real boostback burns
+        // tip substantially further than entry/landing burns for exactly this reason. Raising the
+        // gain lets the same closed-loop exit logic actually do its job: keep burning as long as
+        // it's still improving, instead of always bottoming out at the time floor.
+        private const double BoostbackLateralGain = 1.2;
+        private const double MinBoostbackSeconds = 3.0;
+        private const double MaxBoostbackSeconds = 45.0;
+        private const double BoostbackMissTolerance = 300.0;
+        private const double BoostbackOvershootTolerance = 150.0;
+        private const double BoostbackVelocityCancelledSpeed = 15.0;
+
+        // Turn-then-burn: don't commit thrust until pointed close to the intended direction.
+        // Once burning, the held direction is *not* re-derived from scratch every tick (that's a
+        // tight feedback loop -- thrust changes velocity, which changes retrograde, which changes
+        // the target, which the still-converging attitude is chasing, which perturbs velocity
+        // again -- a recipe for exactly the back-and-forth flipping this was built to eliminate).
+        // Instead it's held fixed, monitored against the live predicted miss, and only nudged
+        // -- gradually, not snapped -- once that miss has drifted enough to be worth correcting.
+        private const double BoostbackAlignmentToleranceDegrees = 5.0;
+        private const double BoostbackReaimMissThresholdMeters = 150.0;
+        private const double BoostbackReaimBlendFactor = 0.2;
+
+        // Coast: ballistic, retrograde-facing, just watching -- the boring middle of the descent
+        // where there's nothing useful to burn for yet.
+        private const double CoastCorrectionMissThreshold = 800.0;
+        private const float CoastCorrectionThrottle = 0.5f;
+
+        // Entry burn: a real deceleration burn (unlike coast's occasional nudge), staying close
+        // to retrograde with only a *bounded tilt* for steering -- not a redirect toward the
+        // target the way boostback/coast lean. Triggers on dynamic pressure (the actual physical
+        // reason a real entry burn exists -- managing reentry heating/loads) with an altitude
+        // fallback for vehicles that never build up much Q. Targets a safe handoff speed at the
+        // landing-burn trigger height rather than zero at the ground, since this isn't the final
+        // commit -- same always-on, never-deferred shape as the landing burn's vertical law.
+        private const double EntryBurnTriggerDynamicPressureKpa = 5.0;
+        private const double CoastToEntryBurnHeight = 6000.0;
+        private const double CoastHeightForLandingBurn = 3000.0;
+        private const double EntryBurnHandoffSpeed = 150.0;
+        private const double EntryBurnDecelFraction = 0.5;
+        private const double EntryBurnKp = 1.0;
+        private const double EntryBurnTiltWeight = 0.3;
+
+        // Landing burn, modeled on the Falcon 9 / Starship final burn: vertical braking is a
+        // non-negotiable, always-on floor (a real suicide burn never "waits" -- it commits from
+        // ignition), and any leftover thrust budget after that floor's claim goes to fine lateral
+        // steering. Position should mostly already be correct by now (boostback + entry burn did
+        // the coarse work); this is the precision touchdown adjustment, not a redirect. Below the
+        // hover zone, it won't commit to touching down while still meaningfully off-target --
+        // it holds a gentle descent rate instead of trading position error for speed.
+        private const double LandingBurnDecelSafetyMargin = 1.2;
+        private const double LandingVerticalKp = 2.5;
+        private const double MinTimeToGo = 3.0;
+        private const double MaxSafeDynamicPressureKpa = 15.0;
+        private const double FinalApproachHeight = 150.0;
+        private const double LandingBurnMaxTiltDegrees = 20.0;
+        private const double HoverZoneHeight = 30.0;
+        private const double HoverPositionTolerance = 3.0;
+        private const double HoverDescentSpeed = -0.3;
+        private const double TouchdownVerticalSpeed = 0.5;
+        private const double TouchdownHeight = 5.0;
+
+        [KSPEvent(guiActive = true, guiName = "Start Computer")]
+        public void StartComputer()
+        {
+            if (computerActive) return;
+            computerActive = true;
+            phase = Phase.Boostback;
+            lastPhase = Phase.Idle;
+            boostbackStartTime = Planetarium.GetUniversalTime();
+            vessel.OnFlyByWire += GuidanceUpdate;
+            logger.Open(vessel.vesselName);
+            UpdateButtonStates();
+        }
+
+        [KSPEvent(guiActive = true, guiName = "Stop Computer", active = false)]
+        public void StopComputer()
+        {
+            if (!computerActive) return;
+            computerActive = false;
+            phase = Phase.Idle;
+            phaseReadout = phase.ToString();
+            vessel.OnFlyByWire -= GuidanceUpdate;
+            vessel.Autopilot.SAS.lockedMode = false;
+            vessel.ActionGroups.SetGroup(KSPActionGroup.SAS, false);
+            logger.Close();
+            UpdateButtonStates();
+        }
+
+        [KSPEvent(guiActive = true, guiName = "Set Landing Target: KSC Pad")]
+        public void SetLandingTarget()
+        {
+            ScreenMessages.PostScreenMessage(
+                "Custom landing-target picker not implemented yet -- using KSC launch pad.",
+                5f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        public override void OnStart(StartState state)
+        {
+            base.OnStart(state);
+            if (state == StartState.Editor) return;
+
+            UpdateButtonStates();
+
+            if (computerActive)
+            {
+                phase = Phase.Boostback;
+                lastPhase = Phase.Idle;
+                vessel.OnFlyByWire += GuidanceUpdate;
+                logger.Open(vessel.vesselName);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (vessel != null) vessel.OnFlyByWire -= GuidanceUpdate;
+            logger.Close();
+        }
+
+        private void UpdateButtonStates()
+        {
+            Events["StartComputer"].active = !computerActive;
+            Events["StopComputer"].active = computerActive;
+        }
+
+        private void GuidanceUpdate(FlightCtrlState ctrl)
+        {
+            if (!computerActive || vessel == null) return;
+
+            try
+            {
+                bool enteringPhase = phase != lastPhase;
+
+                switch (phase)
+                {
+                    case Phase.Boostback:
+                        RunBoostback(ctrl, enteringPhase);
+                        break;
+                    case Phase.Coast:
+                        RunCoast(ctrl, enteringPhase);
+                        break;
+                    case Phase.EntryBurn:
+                        RunEntryBurn(ctrl, enteringPhase);
+                        break;
+                    case Phase.LandingBurn:
+                        RunLandingBurn(ctrl, enteringPhase);
+                        break;
+                    case Phase.Touchdown:
+                        RunTouchdown(ctrl);
+                        break;
+                }
+
+                // Defense-in-depth against any residual chattering in the guidance math: real
+                // engines don't snap throttle instantly either, and this keeps any leftover
+                // tick-to-tick noise from showing up as the abrupt on/off bursts seen before.
+                ctrl.mainThrottle = Mathf.Clamp(ctrl.mainThrottle,
+                    lastCommandedThrottle - MaxThrottleChangePerTick,
+                    lastCommandedThrottle + MaxThrottleChangePerTick);
+                lastCommandedThrottle = ctrl.mainThrottle;
+
+                // Whenever the engine genuinely isn't firing this tick, regardless of phase, take
+                // the opportunity to measure real drag instead of assuming it.
+                if (ctrl.mainThrottle < 0.01f) UpdateDragEstimate();
+
+                lastPhase = phase;
+                phaseReadout = phase.ToString();
+                LogTelemetry(ctrl.mainThrottle);
+            }
+            catch (Exception e)
+            {
+                // Unity swallows exceptions thrown from event callbacks and keeps calling this
+                // every tick regardless -- without this catch, a bug here means the computer
+                // silently stops commanding throttle/attitude at all (no engine, no steering)
+                // with zero indication anything went wrong, forever, instead of failing loudly.
+                Debug.LogException(e);
+                ScreenMessages.PostScreenMessage(
+                    $"Flight computer error, stopping: {e.GetType().Name}: {e.Message}",
+                    8f, ScreenMessageStyle.UPPER_CENTER);
+                StopComputer();
+            }
+        }
+
+        private void LogTelemetry(float throttle)
+        {
+            Vector3d horizontalVelocity = Vector3d.Exclude(LocalRadial(), vessel.srf_velocity);
+
+            logger.LogSample(new FlightSample
+            {
+                Ut = Planetarium.GetUniversalTime(),
+                MissionTime = Planetarium.GetUniversalTime() - boostbackStartTime,
+                Phase = phase.ToString(),
+                Latitude = vessel.latitude,
+                Longitude = vessel.longitude,
+                Altitude = vessel.altitude,
+                HeightFromTerrain = GroundRelativeHeight(),
+                VerticalSpeed = vessel.verticalSpeed,
+                HorizontalSpeed = horizontalVelocity.magnitude,
+                SurfaceSpeed = vessel.srfSpeed,
+                Throttle = throttle,
+                CurrentMissDistance = HorizontalMissToTarget(vessel.GetWorldPos3D()).magnitude,
+                PredictedMissDistance = HorizontalMissToTarget(PredictImpactPosition()).magnitude,
+                AngularVelocity = vessel.angularVelocity.magnitude,
+                DynamicPressureKpa = vessel.dynamicPressurekPa,
+                MassTonnes = vessel.GetTotalMass(),
+                GravityAccel = vessel.graviticAcceleration.magnitude,
+                MaxThrustAccel = EstimateMaxThrustAccel()
+            });
+        }
+
+        private void RunBoostback(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            if (enteringPhase)
+            {
+                bestBoostbackMiss = double.MaxValue;
+                boostbackStage = BoostbackStage.Reorient;
+            }
+
+            Vector3d missHorizontal = HorizontalMissToTarget(PredictImpactPosition());
+            double missDistance = missHorizontal.magnitude;
+
+            // Already heading toward the target with no burn at all -- don't waste fuel.
+            if (enteringPhase && missDistance <= BoostbackMissTolerance)
+            {
+                ctrl.mainThrottle = 0f;
+                phase = Phase.Coast;
+                return;
+            }
+
+            Vector3d velocity = vessel.srf_velocity;
+            Vector3d horizontalVelocity = Vector3d.Exclude(LocalRadial(), velocity);
+
+            // Boostback's real job is killing the ascent stage's horizontal velocity (the
+            // "turn around and head back" maneuver), not nailing position precisely -- that's
+            // the entry burn's and landing burn's job. Keeping the lateral bias small and
+            // strictly perpendicular to retrograde (a tilt, not a blend) means the burn stays
+            // mostly a velocity-cancel, instead of overshooting past zero velocity and
+            // re-accelerating hard in a new direction just to chase the predicted miss number,
+            // which wastes fuel and hands the rest of the descent a much faster entry.
+            Vector3d retro = velocity.magnitude >= MinSteerableSpeed ? -velocity.normalized : Vector3d.zero;
+            Vector3d tilt = retro.magnitude > 1e-6 ? SafeNormalized(Vector3d.Exclude(retro, missHorizontal)) : SafeNormalized(missHorizontal);
+            Vector3d desiredBurnDirection = retro + BoostbackLateralGain * tilt;
+
+            if (boostbackStage == BoostbackStage.Reorient)
+            {
+                // No thrust yet -- nothing to misdirect, and no thrust means velocity (and hence
+                // retrograde) isn't being perturbed by the burn itself, so the target is stable
+                // while the attitude catches up to it.
+                if (desiredBurnDirection.magnitude > 1e-6) HoldDirection(desiredBurnDirection, enteringPhase);
+                ctrl.mainThrottle = 0f;
+
+                if (AngleBetweenDegrees(vessel.ReferenceTransform.up, desiredBurnDirection) <= BoostbackAlignmentToleranceDegrees)
+                {
+                    boostbackStage = BoostbackStage.Burn;
+                    boostbackBurnDirection = SafeNormalized(desiredBurnDirection);
+                    boostbackLastReaimMissDistance = missDistance;
+                    boostbackBurnStartTime = Planetarium.GetUniversalTime();
+                }
+                return;
+            }
+
+            // --- Burn stage: hold the committed direction. Don't re-derive it from scratch every
+            // tick (that's the feedback loop that caused the flipping); only nudge it, gradually,
+            // once the live predicted miss has drifted far enough from where it was when this
+            // direction was last set to actually be worth correcting. ---
+            if (Math.Abs(missDistance - boostbackLastReaimMissDistance) > BoostbackReaimMissThresholdMeters)
+            {
+                boostbackBurnDirection = SafeNormalized(
+                    boostbackBurnDirection * (1.0 - BoostbackReaimBlendFactor) +
+                    desiredBurnDirection.normalized * BoostbackReaimBlendFactor);
+                boostbackLastReaimMissDistance = missDistance;
+            }
+
+            if (boostbackBurnDirection.magnitude > 1e-6)
+            {
+                HoldDirection(boostbackBurnDirection, false);
+            }
+            ctrl.mainThrottle = 1f;
+
+            if (missDistance < bestBoostbackMiss) bestBoostbackMiss = missDistance;
+
+            // Measured from when burning actually started, not from phase entry -- Reorient now
+            // takes a real, variable amount of time with zero throttle, and that time was
+            // silently eating the entire "burn for at least MinBoostbackSeconds" floor before the
+            // engine ever lit. Measured result: 2.8s of Reorient, then only 0.8s of actual burn
+            // before exiting (velocity dropped under the cancelled threshold almost immediately
+            // for a booster that separated at a lower speed than usual) -- nowhere near enough
+            // time for even one gradual re-aim nudge to trigger, let alone matter.
+            double elapsed = Planetarium.GetUniversalTime() - boostbackBurnStartTime;
+            bool closeEnough = missDistance <= BoostbackMissTolerance;
+            bool pastBestPoint = missDistance > bestBoostbackMiss + BoostbackOvershootTolerance;
+            bool velocityCancelled = horizontalVelocity.magnitude <= BoostbackVelocityCancelledSpeed;
+            bool minTimeElapsed = elapsed >= MinBoostbackSeconds;
+
+            if ((minTimeElapsed && (closeEnough || pastBestPoint || velocityCancelled)) || elapsed >= MaxBoostbackSeconds)
+            {
+                ctrl.mainThrottle = 0f;
+                phase = Phase.Coast;
+            }
+        }
+
+        private void RunCoast(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            Vector3d missHorizontal = HorizontalMissToTarget(PredictImpactPosition());
+
+            if (missHorizontal.magnitude > CoastCorrectionMissThreshold)
+            {
+                Vector3d burnDirection = SafeNormalized(missHorizontal);
+                if (burnDirection.magnitude > 1e-6) HoldDirection(burnDirection, enteringPhase);
+                ctrl.mainThrottle = CoastCorrectionThrottle;
+            }
+            else
+            {
+                HoldRetrogradeOnly(enteringPhase);
+                ctrl.mainThrottle = 0f;
+            }
+
+            double height = GroundRelativeHeight();
+            bool descending = vessel.verticalSpeed < 0;
+            bool dynamicPressureTrigger = vessel.dynamicPressurekPa >= EntryBurnTriggerDynamicPressureKpa;
+            bool heightFallback = height <= CoastToEntryBurnHeight;
+
+            if (descending && (dynamicPressureTrigger || heightFallback))
+            {
+                phase = Phase.EntryBurn;
+            }
+        }
+
+        private void RunEntryBurn(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            double height = GroundRelativeHeight();
+            double maxThrustAccel = EstimateMaxThrustAccel();
+            Vector3d gravity = vessel.graviticAcceleration;
+            double maxDecel = Math.Max(maxThrustAccel - gravity.magnitude, 0.0);
+
+            // Same always-on, never-deferred shape as the landing burn's vertical floor, but
+            // targeting a safe speed to arrive at the landing-burn handoff height with, not zero
+            // at the ground -- this is a deceleration burn, not the final commit.
+            double remainingHeight = Math.Max(height - CoastHeightForLandingBurn, 0.0);
+            double comfortDecel = maxDecel * EntryBurnDecelFraction;
+            double allowedSpeedNow = -Math.Sqrt(EntryBurnHandoffSpeed * EntryBurnHandoffSpeed + 2.0 * comfortDecel * remainingHeight);
+            double verticalAccelCmd = EntryBurnKp * (allowedSpeedNow - vessel.verticalSpeed);
+            verticalAccelCmd = Math.Max(verticalAccelCmd, -gravity.magnitude);
+
+            double thrustAccelNeeded = verticalAccelCmd + gravity.magnitude;
+            ctrl.mainThrottle = maxThrustAccel > 0 ? Mathf.Clamp01((float)(thrustAccelNeeded / maxThrustAccel)) : 0f;
+
+            // Direction: stay close to retrograde, only *tilting* (perpendicular bias, bounded by
+            // EntryBurnTiltWeight) toward correcting course -- not turning to face the target.
+            Vector3d velocity = vessel.srf_velocity;
+            Vector3d retro = velocity.magnitude >= MinSteerableSpeed ? -velocity.normalized : Vector3d.zero;
+
+            // Tilting off retrograde only buys anything while the engine is actually pushing.
+            // With no thrust, a held tilt does nothing but present an angle of attack to the
+            // airstream -- aerodynamics then nudge the trajectory in whatever direction that
+            // tilt happens to be facing, which is just as likely to push it away from the pad as
+            // toward it, and isn't accounted for in the impact prediction at all. Hold pure
+            // retrograde whenever there's no real thrust to vector.
+            Vector3d burnDirection = retro;
+            if (ctrl.mainThrottle >= 0.01f)
+            {
+                Vector3d missHorizontal = HorizontalMissToTarget(PredictImpactPosition());
+                Vector3d tilt = retro.magnitude > 1e-6 ? SafeNormalized(Vector3d.Exclude(retro, missHorizontal)) : SafeNormalized(missHorizontal);
+                burnDirection = retro + EntryBurnTiltWeight * tilt;
+            }
+
+            if (burnDirection.magnitude > 1e-6) HoldDirection(burnDirection, enteringPhase);
+
+            if (height <= CoastHeightForLandingBurn && vessel.verticalSpeed < 0)
+            {
+                phase = Phase.LandingBurn;
+            }
+        }
+
+        private void RunLandingBurn(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            if (enteringPhase) vessel.ActionGroups.SetGroup(KSPActionGroup.Gear, true);
+
+            double height = GroundRelativeHeight();
+            double maxThrustAccel = EstimateMaxThrustAccel();
+            Vector3d gravity = vessel.graviticAcceleration;
+            Vector3d radial = LocalRadial();
+
+            // --- Vertical: a real suicide burn, always on, never deferred. ---
+            // Previously: a target descent-speed curve (-sqrt(2*comfortDecel*height)) chased by
+            // a P-term. That curve is *more* permissive (allows higher speed at a given height)
+            // the *larger* comfortDecel is, since a bigger reserved margin means it trusts itself
+            // to brake harder later -- raising the fraction made it wait longer, not less.
+            // Worse, the curve's slope diverges as height->0, so a finite-gain P-controller
+            // chasing it falls further behind the closer it gets, with less room left to recover.
+            // Measured result: throttle sat at exactly 0.00 for 14 seconds and 2400m of freefall,
+            // only reaching full throttle at 145m -- already too late by then.
+            // Instead, compute the deceleration actually required, right now, to reach v=0 at
+            // h=0 from the *current* state (v^2 = 2*a*h), recomputed fresh every tick. This has
+            // no lag to fall behind on: if last tick undershot, this tick's v and h already
+            // reflect that, so the required number is automatically higher -- it's the curve
+            // and the controller collapsed into one self-correcting calculation.
+            Vector3d rHoriz = HorizontalMissToTarget(vessel.GetWorldPos3D());
+            Vector3d vHoriz = Vector3d.Exclude(radial, vessel.srf_velocity);
+
+            double verticalAccelCmd;
+            if (height <= HoverZoneHeight && rHoriz.magnitude > HoverPositionTolerance)
+            {
+                // Still meaningfully off-target this close to the ground -- don't rush to stop,
+                // hold a steady gentle descent instead so there's time to finish centering.
+                verticalAccelCmd = LandingVerticalKp * (HoverDescentSpeed - vessel.verticalSpeed);
+            }
+            else
+            {
+                double requiredDecel = vessel.verticalSpeed < 0
+                    ? (vessel.verticalSpeed * vessel.verticalSpeed) / (2.0 * Math.Max(height, 0.01))
+                    : 0.0;
+                // A small margin, not a large reserved fraction: covers tilt cosine loss, throttle
+                // rate limiting, and engine response lag, without reintroducing a wide "it's fine
+                // to coast" envelope.
+                verticalAccelCmd = requiredDecel * LandingBurnDecelSafetyMargin;
+            }
+
+            verticalAccelCmd = Math.Max(verticalAccelCmd, -gravity.magnitude);
+
+            // verticalThrustAccel is exactly radial*(verticalAccelCmd + g) -- always >= 0, i.e.
+            // always points away from the ground, by construction (never needs a safety clamp).
+            Vector3d verticalThrustAccel = radial * verticalAccelCmd - gravity;
+
+            // --- Lateral: Zero-Effort-Miss/Zero-Effort-Velocity, restricted to the horizontal
+            // plane only (gravity has no horizontal component, so it naturally drops out of
+            // zem/zev here -- no vertical safety implications, just precision steering). This is
+            // the fine touchdown-point correction; the coarse work already happened in boostback
+            // and the entry burn. ---
+            // The textbook a = -(6/T^2)(r + v*T) + (2/T)*v assumes r points FROM target TO
+            // vehicle (vehicle's position relative to target). rHoriz here is the opposite sign
+            // (HorizontalMissToTarget points FROM vehicle TO target, matching its use everywhere
+            // else as a "tilt toward target" vector) -- substituting r = -rHoriz into that
+            // formula gives the signs below. Getting this backwards doesn't just misbehave, it
+            // actively accelerates away from the target, harder the faster it's already closing.
+            double timeToGo = Math.Max(EstimateTimeToImpact(), MinTimeToGo);
+            Vector3d zemHoriz = rHoriz - vHoriz * timeToGo;
+            Vector3d lateralThrustAccel = (6.0 / (timeToGo * timeToGo)) * zemHoriz + (2.0 / timeToGo) * vHoriz;
+
+            // Steer by *tilting* off the vertical floor's own thrust axis, bounded to a fixed
+            // maximum angle -- the same shape Boostback/EntryBurn already use, not a vector-sum-
+            // then-clip-to-leftover-budget. The old leftover-budget approach let lateral claim
+            // *all* of maxThrustAccel whenever the vertical floor happened to want near-zero
+            // thrust (e.g. still comfortably ahead of the glideslope, nothing to brake yet) --
+            // which is exactly when it would swing the whole vehicle to a near-90-degree flat
+            // burn. A real, larger, slower-rotating booster can't survive that without flipping.
+            // Bounding the angle directly, and scaling throttle to still hit the intended vertical
+            // decel through that tilt, keeps the lean physically bounded no matter how much
+            // lateral correction ZEM/ZEV would otherwise ask for.
+            double qSafeFraction = height <= FinalApproachHeight
+                ? 1.0
+                : Math.Max(0.0, 1.0 - vessel.dynamicPressurekPa / MaxSafeDynamicPressureKpa);
+
+            Vector3d primaryDirection = verticalThrustAccel.magnitude > 1e-3 ? verticalThrustAccel.normalized : radial;
+            Vector3d lateralDirection = SafeNormalized(Vector3d.Exclude(primaryDirection, lateralThrustAccel));
+            double maxTiltWeight = Math.Tan(LandingBurnMaxTiltDegrees * Math.PI / 180.0) * qSafeFraction;
+            double desiredTiltWeight = maxThrustAccel > 0 ? lateralThrustAccel.magnitude / maxThrustAccel : 0.0;
+            double tiltWeight = Math.Min(desiredTiltWeight, maxTiltWeight);
+
+            Vector3d burnDirection = primaryDirection + tiltWeight * lateralDirection;
+            double requiredAccelMagnitude = verticalThrustAccel.magnitude * Math.Sqrt(1.0 + tiltWeight * tiltWeight);
+
+            if (requiredAccelMagnitude > 1e-3 && maxThrustAccel > 0 && burnDirection.magnitude > 1e-6)
+            {
+                HoldDirection(burnDirection, enteringPhase);
+                ctrl.mainThrottle = Mathf.Clamp01((float)(requiredAccelMagnitude / maxThrustAccel));
+            }
+            else
+            {
+                ctrl.mainThrottle = 0f;
+            }
+
+            double descentSpeed = -vessel.verticalSpeed;
+            if (vessel.LandedOrSplashed || (height <= TouchdownHeight && descentSpeed <= TouchdownVerticalSpeed))
+            {
+                phase = Phase.Touchdown;
+            }
+        }
+
+        private void RunTouchdown(FlightCtrlState ctrl)
+        {
+            ctrl.mainThrottle = 0f;
+            StopComputer();
+        }
+
+        private Vector3d TargetWorldPosition()
+        {
+            return vessel.mainBody.GetWorldSurfacePosition(targetLatitude, targetLongitude, targetAltitude);
+        }
+
+        private Vector3d LocalRadial()
+        {
+            return (vessel.GetWorldPos3D() - vessel.mainBody.position).normalized;
+        }
+
+        private Vector3d HorizontalMissToTarget(Vector3d fromWorldPos)
+        {
+            return Vector3d.Exclude(LocalRadial(), TargetWorldPosition() - fromWorldPos);
+        }
+
+        // Time to fall (free-fall, no thrust/drag) from current altitude to target altitude.
+        // Used both for impact-point prediction and as the guidance time-to-go estimate.
+        private double EstimateTimeToImpact()
+        {
+            double g = vessel.graviticAcceleration.magnitude;
+            double deltaH = vessel.altitude - targetAltitude;
+            if (g <= 0 || deltaH <= 0) return 0.0;
+
+            double verticalSpeed = vessel.verticalSpeed;
+            double discriminant = verticalSpeed * verticalSpeed + 2.0 * g * deltaH;
+            return (verticalSpeed + Math.Sqrt(discriminant)) / g;
+        }
+
+        // Predicted impact point: free-fall vertically (no thrust/drag modeled there), but the
+        // horizontal component bleeds off at estimatedHorizontalDragDecel -- a continuously
+        // *measured* rate (see UpdateDragEstimate), not an assumed constant, so this prediction
+        // self-corrects to whatever this vehicle's actual drag is instead of needing a guessed
+        // overshoot margin tuned per craft.
+        private Vector3d PredictImpactPosition()
+        {
+            double timeToImpact = EstimateTimeToImpact();
+            if (timeToImpact <= 0) return vessel.GetWorldPos3D();
+
+            Vector3d horizontalVelocity = Vector3d.Exclude(LocalRadial(), vessel.srf_velocity);
+            double speed = horizontalVelocity.magnitude;
+            if (speed < 1e-6) return vessel.GetWorldPos3D();
+
+            double stopTime = estimatedHorizontalDragDecel > 1e-6 ? speed / estimatedHorizontalDragDecel : double.MaxValue;
+            double effectiveTime = Math.Min(timeToImpact, stopTime);
+            double distance = speed * effectiveTime - 0.5 * estimatedHorizontalDragDecel * effectiveTime * effectiveTime;
+
+            return vessel.GetWorldPos3D() + horizontalVelocity.normalized * distance;
+        }
+
+        // Measures horizontal drag deceleration directly from observed flight whenever the
+        // engine isn't firing (so thrust can't be mistaken for drag) -- this is the "keep
+        // rechecking instead of committing to a number it thinks will work" mechanism: every
+        // unpowered tick is a fresh data point that corrects the impact predictor used by
+        // boostback's and the entry burn's targeting.
+        private void UpdateDragEstimate()
+        {
+            double ut = Planetarium.GetUniversalTime();
+            double horizontalSpeed = Vector3d.Exclude(LocalRadial(), vessel.srf_velocity).magnitude;
+
+            if (lastUtForDrag > 0)
+            {
+                double dt = ut - lastUtForDrag;
+                if (dt > 1e-3)
+                {
+                    double decelObserved = (lastHorizontalSpeedForDrag - horizontalSpeed) / dt;
+                    if (decelObserved > 0)
+                    {
+                        estimatedHorizontalDragDecel = estimatedHorizontalDragDecel * (1.0 - DragEstimateFilterAlpha)
+                            + decelObserved * DragEstimateFilterAlpha;
+                    }
+                }
+            }
+
+            lastHorizontalSpeedForDrag = horizontalSpeed;
+            lastUtForDrag = ut;
+        }
+
+        // heightFromTerrain is distance to the terrain *mesh*, which over ocean means the
+        // seafloor, not the water surface -- it can read hundreds of meters when the vessel
+        // is actually seconds from splashing down. Taking the min against sea-level altitude
+        // (the water surface) fixes that without breaking the over-land case, where terrain
+        // is at/above sea level and heightFromTerrain is already the smaller, correct value.
+        private double GroundRelativeHeight()
+        {
+            return vessel.heightFromTerrain >= 0
+                ? Math.Min(vessel.heightFromTerrain, vessel.altitude)
+                : vessel.altitude;
+        }
+
+        private double EstimateMaxThrustAccel()
+        {
+            float maxThrustKn = vessel.FindPartModulesImplementing<ModuleEngines>()
+                .Where(e => e.EngineIgnited)
+                .Sum(e => e.maxThrust * (e.thrustPercentage / 100f));
+
+            float massTonnes = vessel.GetTotalMass();
+            return massTonnes > 0f ? maxThrustKn / massTonnes : 0.0;
+        }
+
+        private static Vector3d SafeNormalized(Vector3d v)
+        {
+            return v.magnitude > 1e-6 ? v.normalized : Vector3d.zero;
+        }
+
+        private static double AngleBetweenDegrees(Vector3d a, Vector3d b)
+        {
+            if (a.magnitude < 1e-6 || b.magnitude < 1e-6) return 0.0;
+            double dot = Vector3d.Dot(a.normalized, b.normalized);
+            dot = Math.Max(-1.0, Math.Min(1.0, dot));
+            return Math.Acos(dot) * (180.0 / Math.PI);
+        }
+
+        private void HoldRetrogradeOnly(bool resetPid)
+        {
+            Vector3d velocity = vessel.srf_velocity;
+            if (velocity.magnitude < MinSteerableSpeed) return;
+            HoldDirection(-velocity, resetPid);
+        }
+
+        // SAS auto-modes (Retrograde etc.) read the navball's global orbit/surface display
+        // mode, which is meaningless for a vessel that isn't camera-focused. Driving SAS's
+        // direction lock directly avoids that, and avoids hand-built quaternions entirely.
+        private void HoldDirection(Vector3d worldDirection, bool resetPid)
+        {
+            if (worldDirection.magnitude < 1e-6) return;
+            Vector3d normalized = worldDirection.normalized;
+
+            // The commanded direction is recomputed fresh every tick from live state and can
+            // jitter tick-to-tick (most acutely near touchdown, where the guidance law's gain
+            // grows as 1/timeToGo^2) -- feeding that raw and noisy into SAS gives it a constantly
+            // moving target it can't settle onto. Smoothing it gives SAS something trackable.
+            filteredDirection = (resetPid || filteredDirection.magnitude < 1e-6)
+                ? normalized
+                : SafeNormalized(filteredDirection * (1.0 - DirectionFilterAlpha) + normalized * DirectionFilterAlpha);
+
+            // VesselAutopilot.Update() (stock, runs every physics tick) checks the SAS action
+            // group flag *first* and calls Disable() whenever it's off -- so Enable() alone
+            // gets silently undone on the very next tick unless the action group is also set.
+            // This is also what the SAS keybind itself does, so it's the same engagement path
+            // manual control already gets, just driven from code instead of a keypress.
+            vessel.ActionGroups.SetGroup(KSPActionGroup.SAS, true);
+
+            var autopilot = vessel.Autopilot;
+            if (!autopilot.Enabled) autopilot.Enable(VesselAutopilot.AutopilotMode.StabilityAssist);
+
+            // Despite the name, SAS.lockedMode = true makes ControlUpdate() chase
+            // lockedRotation -- a quaternion snapshotted ONCE, the instant FlyByWire first
+            // connects -- and ignores targetOrientation entirely from then on. Our direction
+            // changes every tick via SetTargetOrientation, so lockedMode must stay false; that's
+            // the branch that actually reads targetOrientation every tick.
+            var sas = autopilot.SAS;
+            sas.lockedMode = false;
+            sas.SetTargetOrientation((Vector3)filteredDirection, resetPid);
+        }
+    }
+}

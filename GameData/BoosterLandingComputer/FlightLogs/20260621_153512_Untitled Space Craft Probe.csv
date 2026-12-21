@@ -1,0 +1,2 @@
+ut,missionTime,phase,latitude,longitude,altitude,heightFromTerrain,verticalSpeed,horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance,angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel
+19429.395,0.020,Boostback,-0.098513,-74.417317,4073.7,4044.8,-39.02,27.06,47.49,1.00,1472.9,2151.7,0.141,0.743,20.149,9.619,26.800
