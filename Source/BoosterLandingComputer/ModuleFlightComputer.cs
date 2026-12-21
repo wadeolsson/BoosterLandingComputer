@@ -69,6 +69,21 @@ namespace BoosterLandingComputer
         private double lastUtForDrag = -1.0;
         private const double DragEstimateFilterAlpha = 0.2;
 
+        // A deceleration is only drag at the dynamic pressure it was measured at, and q varies
+        // by orders of magnitude over a descent. Dividing the measurement out into an effective
+        // drag area (mass-normalised, so staging and propellant burn-off don't corrupt it) gives
+        // a figure that stays valid when conditions change, and can be turned back into a
+        // deceleration for whatever q the vehicle is in now -- including while the engine is
+        // firing, when no clean measurement is possible.
+        private double estimatedDragArea = 0.0;
+        private const double MinQForDragCalibrationKpa = 0.05;
+
+        // Samples are differences between consecutive observations, so they are only meaningful
+        // if the observations are adjacent in time. Without this, the first unpowered tick after
+        // a burn differenced across the entire burn -- turning the thrust the estimator exists
+        // to exclude into its single largest input.
+        private const double MaxDragSampleIntervalSeconds = 0.5;
+
         private const double MinSteerableSpeed = 0.5;
         private const double DirectionFilterAlpha = 0.35;
         private const float MaxThrottleChangePerTick = 0.08f;
@@ -731,11 +746,28 @@ namespace BoosterLandingComputer
             double speed = horizontalVelocity.magnitude;
             if (speed < 1e-6) return vessel.GetWorldPos3D();
 
-            double stopTime = estimatedHorizontalDragDecel > 1e-6 ? speed / estimatedHorizontalDragDecel : double.MaxValue;
+            double dragDecel = CurrentHorizontalDragDecel();
+            double stopTime = dragDecel > 1e-6 ? speed / dragDecel : double.MaxValue;
             double effectiveTime = Math.Min(timeToImpact, stopTime);
-            double distance = speed * effectiveTime - 0.5 * estimatedHorizontalDragDecel * effectiveTime * effectiveTime;
+            double distance = speed * effectiveTime - 0.5 * dragDecel * effectiveTime * effectiveTime;
 
             return vessel.GetWorldPos3D() + horizontalVelocity.normalized * distance;
+        }
+
+        // Drag deceleration for the conditions the vehicle is in right now. Calibrating on an
+        // effective area and re-evaluating against live q keeps the prediction tracking through
+        // a powered descent, where the direct measurement is unavailable and the last clean
+        // reading -- taken higher up, in thinner air -- would otherwise be held long past the
+        // point where it described anything. Falls back to the raw measurement before the first
+        // calibration lands.
+        private double CurrentHorizontalDragDecel()
+        {
+            if (estimatedDragArea <= 0.0) return estimatedHorizontalDragDecel;
+
+            double massTonnes = vessel.GetTotalMass();
+            if (massTonnes <= 0.0) return estimatedHorizontalDragDecel;
+
+            return estimatedDragArea * vessel.dynamicPressurekPa / massTonnes;
         }
 
         // Measures horizontal drag deceleration directly from observed flight whenever the
@@ -751,13 +783,26 @@ namespace BoosterLandingComputer
             if (lastUtForDrag > 0)
             {
                 double dt = ut - lastUtForDrag;
-                if (dt > 1e-3)
+                if (dt > 1e-3 && dt <= MaxDragSampleIntervalSeconds)
                 {
                     double decelObserved = (lastHorizontalSpeedForDrag - horizontalSpeed) / dt;
                     if (decelObserved > 0)
                     {
                         estimatedHorizontalDragDecel = estimatedHorizontalDragDecel * (1.0 - DragEstimateFilterAlpha)
                             + decelObserved * DragEstimateFilterAlpha;
+
+                        // q*area/mass has units of acceleration with q in kPa and mass in
+                        // tonnes, so the same arithmetic inverts to an area and back again.
+                        double q = vessel.dynamicPressurekPa;
+                        double massTonnes = vessel.GetTotalMass();
+                        if (q >= MinQForDragCalibrationKpa && massTonnes > 0.0)
+                        {
+                            double areaObserved = decelObserved * massTonnes / q;
+                            estimatedDragArea = estimatedDragArea <= 0.0
+                                ? areaObserved
+                                : estimatedDragArea * (1.0 - DragEstimateFilterAlpha)
+                                    + areaObserved * DragEstimateFilterAlpha;
+                        }
                     }
                 }
             }
