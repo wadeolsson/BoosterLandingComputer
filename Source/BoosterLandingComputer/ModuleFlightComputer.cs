@@ -432,7 +432,12 @@ namespace BoosterLandingComputer
                 GravityAccel = vessel.graviticAcceleration.magnitude,
                 MaxThrustAccel = EstimateMaxThrustAccel(),
                 RemainingBurnSeconds = remainingBurnSeconds,
-                RequiredBurnSeconds = requiredBurnSeconds
+                RequiredBurnSeconds = requiredBurnSeconds,
+                // Whether the vehicle is still flying is a fact the game already knows, and
+                // recording it ends the guesswork over how a log finished. Without it a flight
+                // that touched down and one whose log simply stopped are the same few numbers,
+                // and the difference had to be inferred from height and descent rate.
+                Situation = vessel.situation.ToString()
             });
         }
 

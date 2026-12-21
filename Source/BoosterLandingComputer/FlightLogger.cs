@@ -26,6 +26,7 @@ namespace BoosterLandingComputer
         public double MaxThrustAccel;
         public double RemainingBurnSeconds;
         public double RequiredBurnSeconds;
+        public string Situation;
     }
 
     // Writes one CSV file per computer run to GameData/BoosterLandingComputer/FlightLogs,
@@ -52,7 +53,7 @@ namespace BoosterLandingComputer
             writer.WriteLine("ut,missionTime,phase,latitude,longitude,altitude,heightFromTerrain,verticalSpeed," +
                               "horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance," +
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
-                              "remainingBurnSeconds,requiredBurnSeconds");
+                              "remainingBurnSeconds,requiredBurnSeconds,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -70,7 +71,7 @@ namespace BoosterLandingComputer
                 s.PredictedMissDistance.ToString("F1"), s.AngularVelocity.ToString("F3"),
                 s.DynamicPressureKpa.ToString("F3"), s.MassTonnes.ToString("F3"),
                 s.GravityAccel.ToString("F3"), s.MaxThrustAccel.ToString("F3"),
-                Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds)));
+                Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds), s.Situation));
             writer.Flush();
         }
 
