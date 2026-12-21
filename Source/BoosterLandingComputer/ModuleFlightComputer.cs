@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace BoosterLandingComputer
@@ -56,6 +55,14 @@ namespace BoosterLandingComputer
         // the part's right-click readout and the telemetry log.
         private double remainingBurnSeconds;
         private double requiredBurnSeconds;
+
+        // Scratch state for the per-tick propellant maths. The guidance runs inside the physics
+        // loop, where anything allocated is allocated 50 times a second for the whole descent,
+        // and the collector's pauses land directly on the control loop. Both of these are
+        // cleared and refilled rather than rebuilt.
+        private readonly List<ModuleEngines> activeEngines = new List<ModuleEngines>();
+        private readonly Dictionary<int, double> propellantDemand = new Dictionary<int, double>();
+        private double activeEnginesUt = double.NegativeInfinity;
         private bool lowPropellantWarned;
         private bool thrustStarvationWarned;
 
@@ -835,16 +842,37 @@ namespace BoosterLandingComputer
         // makes the estimate describe thrust actually available this tick. With every engine
         // dry the estimate goes to zero, and the phases' existing "maxThrustAccel > 0" guards
         // stop commanding a throttle that cannot be honoured.
+        // Five callers want this list each tick. FindPartModulesImplementing walks every part
+        // and every module on it and hands back a fresh list each time, so it is gathered once
+        // per tick and shared -- the engine set cannot change between callers within one tick.
         private List<ModuleEngines> ActiveEngines()
         {
-            return vessel.FindPartModulesImplementing<ModuleEngines>()
-                .Where(e => e.EngineIgnited && !e.flameout && e.maxThrust > 0f)
-                .ToList();
+            double ut = Planetarium.GetUniversalTime();
+            if (ut == activeEnginesUt) return activeEngines;
+
+            activeEngines.Clear();
+            var parts = vessel.parts;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var modules = parts[i].Modules;
+                for (int j = 0; j < modules.Count; j++)
+                {
+                    var engine = modules[j] as ModuleEngines;
+                    if (engine != null && engine.EngineIgnited && !engine.flameout && engine.maxThrust > 0f)
+                        activeEngines.Add(engine);
+                }
+            }
+
+            activeEnginesUt = ut;
+            return activeEngines;
         }
 
         private double EstimateMaxThrustAccel()
         {
-            float maxThrustKn = ActiveEngines().Sum(e => e.maxThrust * (e.thrustPercentage / 100f));
+            var engines = ActiveEngines();
+            double maxThrustKn = 0.0;
+            for (int i = 0; i < engines.Count; i++)
+                maxThrustKn += engines[i].maxThrust * (engines[i].thrustPercentage / 100f);
 
             float massTonnes = vessel.GetTotalMass();
             return massTonnes > 0f ? maxThrustKn / massTonnes : 0.0;
@@ -865,7 +893,8 @@ namespace BoosterLandingComputer
             var engines = ActiveEngines();
             if (engines.Count == 0) return 0.0;
 
-            var demandPerResource = new Dictionary<int, double>();
+            var demandPerResource = propellantDemand;
+            demandPerResource.Clear();
 
             foreach (var engine in engines)
             {
