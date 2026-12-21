@@ -935,7 +935,11 @@ namespace BoosterLandingComputer
                 }
             }
 
-            if (demandPerResource.Count == 0) return 0.0;
+            // No mass-bearing propellant among the firing engines means this vehicle's
+            // endurance cannot be judged this way (a jet burning only intake air, an ion drive
+            // on charge). That is unknown, not empty -- reporting zero here would condemn every
+            // such burn as underfunded. Infinity leaves the margin check to pass quietly.
+            if (demandPerResource.Count == 0) return double.PositiveInfinity;
 
             // Whichever propellant runs out first ends the burn, so the shortest duration wins.
             double shortest = double.MaxValue;
@@ -987,9 +991,11 @@ namespace BoosterLandingComputer
 
             bool underfunded = requiredBurnSeconds * PropellantMarginSafetyFactor > remainingBurnSeconds;
 
+            string left = double.IsInfinity(remainingBurnSeconds)
+                ? "unmetered" : string.Format("{0:F1}s left", remainingBurnSeconds);
             propellantReadout = double.IsInfinity(requiredBurnSeconds)
-                ? string.Format("{0:F1}s left / stop impossible", remainingBurnSeconds)
-                : string.Format("{0:F1}s left / {1:F1}s needed", remainingBurnSeconds, requiredBurnSeconds);
+                ? string.Format("{0} / stop impossible", left)
+                : string.Format("{0} / {1:F1}s needed", left, requiredBurnSeconds);
 
             // Warn once rather than every tick: the pilot needs to know in time to stage, abort
             // or stretch the descent, and a message repeating 50 times a second buries that.

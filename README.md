@@ -33,6 +33,9 @@ build is already installed.
 **KSP loads plugin assemblies once, at startup.** Restart the game to pick up a
 new build; rebuilding while it runs changes nothing in the running session.
 
+If `obj/` is ever deleted, run `msbuild -t:restore` on the project before
+building again.
+
 ## Flying it
 
 Right-click the part in flight:
