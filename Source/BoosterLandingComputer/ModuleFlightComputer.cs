@@ -28,11 +28,17 @@ namespace BoosterLandingComputer
         [KSPField(isPersistant = true)]
         public double targetAltitude = 70.0;
 
+        [KSPField(isPersistant = true)]
+        public string targetName = "KSC Pad";
+
         [KSPField(guiActive = true, guiName = "BLC Phase")]
         public string phaseReadout = "Idle";
 
         [KSPField(guiActive = true, guiName = "BLC Propellant")]
         public string propellantReadout = "--";
+
+        [KSPField(guiActive = true, guiName = "BLC Target")]
+        public string targetReadout = "KSC Pad";
 
         private Phase phase = Phase.Idle;
         private Phase lastPhase = Phase.Idle;
@@ -175,12 +181,118 @@ namespace BoosterLandingComputer
             UpdateButtonStates();
         }
 
-        [KSPEvent(guiActive = true, guiName = "Set Landing Target: KSC Pad")]
-        public void SetLandingTarget()
+        // Every flight ever logged landed at the same hardcoded KSC coordinates, because
+        // that was the only target the computer could hold. The guidance itself was never
+        // Kerbin-specific -- it reads gravity, pressure and terrain live -- so the pad was a
+        // limit of the interface, not of the maths. These four give it somewhere else to go:
+        // a map waypoint, another vessel (a droneship), the spot it is standing on, or the
+        // pad as before.
+        private const double KscPadLatitude = -0.0972;
+        private const double KscPadLongitude = -74.5577;
+        // The pad is a structure standing above the terrain mesh, so its touchdown height is
+        // not TerrainAltitude() at those coordinates. This figure is the one every logged
+        // landing was flown against; it stays measured rather than computed.
+        private const double KscPadAltitude = 70.0;
+
+        [KSPEvent(guiActive = true, guiName = "BLC Target: KSC Pad")]
+        public void SetTargetKscPad()
         {
+            ApplyTarget(KscPadLatitude, KscPadLongitude, KscPadAltitude, "KSC Pad");
+        }
+
+        [KSPEvent(guiActive = true, guiName = "BLC Target: Nav Waypoint")]
+        public void SetTargetNavWaypoint()
+        {
+            var waypoint = NavWaypoint.fetch;
+            if (waypoint == null || !waypoint.IsActive)
+            {
+                PostTargetRefusal("no active navigation waypoint -- set one on the map first.");
+                return;
+            }
+            if (waypoint.Body != vessel.mainBody)
+            {
+                PostTargetRefusal($"waypoint is on {waypoint.Body.bodyName}, not {vessel.mainBody.bodyName}.");
+                return;
+            }
+
+            // A waypoint's own Altitude is relative to the surface it was dropped on, so the
+            // touchdown height comes from the terrain at those coordinates instead.
+            ApplyTarget(waypoint.Latitude, waypoint.Longitude,
+                SurfaceAltitudeAt(waypoint.Latitude, waypoint.Longitude), "Nav Waypoint");
+        }
+
+        [KSPEvent(guiActive = true, guiName = "BLC Target: Selected Vessel")]
+        public void SetTargetSelectedVessel()
+        {
+            Vessel target = vessel.targetObject?.GetVessel();
+            if (target == null)
+            {
+                PostTargetRefusal("no vessel targeted -- select one first.");
+                return;
+            }
+            if (target == vessel)
+            {
+                PostTargetRefusal("cannot land on itself.");
+                return;
+            }
+            if (target.mainBody != vessel.mainBody)
+            {
+                PostTargetRefusal($"{target.vesselName} is at {target.mainBody.bodyName}, not {vessel.mainBody.bodyName}.");
+                return;
+            }
+
+            // Take the target's own altitude rather than the terrain's: a droneship floats at
+            // sea level over a seafloor that may be kilometres down, and a landed vessel's
+            // deck is above the ground it sits on.
+            ApplyTarget(target.latitude, target.longitude, target.altitude, target.vesselName);
+        }
+
+        [KSPEvent(guiActive = true, guiName = "BLC Target: Here")]
+        public void SetTargetHere()
+        {
+            // Standing on the pad before launch, this records the exact spot to come back to.
+            double altitude = vessel.LandedOrSplashed
+                ? vessel.altitude
+                : SurfaceAltitudeAt(vessel.latitude, vessel.longitude);
+            ApplyTarget(vessel.latitude, vessel.longitude, altitude, "Marked Spot");
+        }
+
+        private void ApplyTarget(double latitude, double longitude, double altitude, string name)
+        {
+            targetLatitude = latitude;
+            targetLongitude = longitude;
+            targetAltitude = altitude;
+            targetName = name;
+            UpdateTargetReadout();
+
             ScreenMessages.PostScreenMessage(
-                "Custom landing-target picker not implemented yet -- using KSC launch pad.",
+                $"BLC target: {name} ({latitude:F4}, {longitude:F4}) at {altitude:F0}m",
                 5f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        private void PostTargetRefusal(string reason)
+        {
+            // Refusing out loud and keeping the previous target beats silently retargeting to
+            // somewhere the vehicle cannot reach.
+            ScreenMessages.PostScreenMessage($"BLC: {reason} Target unchanged ({targetName}).",
+                6f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        // Sea level is the floor: over water TerrainAltitude() returns the seafloor, which is
+        // not where a vehicle stops.
+        private double SurfaceAltitudeAt(double latitude, double longitude)
+        {
+            double terrain = vessel.mainBody.TerrainAltitude(latitude, longitude);
+            return vessel.mainBody.ocean ? Math.Max(terrain, 0.0) : terrain;
+        }
+
+        private void UpdateTargetReadout()
+        {
+            if (vessel == null) { targetReadout = targetName; return; }
+            double missKm = HorizontalMissToTarget(vessel.GetWorldPos3D()).magnitude / 1000.0;
+            targetReadout = missKm >= 1.0
+                ? $"{targetName} ({missKm:F1} km)"
+                : $"{targetName} ({missKm * 1000.0:F0} m)";
         }
 
         public override void OnStart(StartState state)
@@ -256,6 +368,7 @@ namespace BoosterLandingComputer
 
                 lastPhase = phase;
                 phaseReadout = phase.ToString();
+                UpdateTargetReadout();
                 LogTelemetry(ctrl.mainThrottle);
             }
             catch (Exception e)
