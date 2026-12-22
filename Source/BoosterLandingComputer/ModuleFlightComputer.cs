@@ -518,6 +518,7 @@ namespace BoosterLandingComputer
             base.OnStart(state);
             if (state == StartState.Editor) return;
 
+            CatchNet.Register(this);
             UpdateButtonStates();
 
             if (computerActive)
@@ -531,8 +532,22 @@ namespace BoosterLandingComputer
 
         private void OnDestroy()
         {
+            CatchNet.Unregister(this);
             if (vessel != null) vessel.OnFlyByWire -= GuidanceUpdate;
             logger.Close();
+        }
+
+        // What ground equipment is allowed to ask about an inbound vehicle. Exposed as methods
+        // rather than by making the guidance internals public, so a tower reads the same
+        // resolved target the guidance is actually flying at.
+        public Vector3d ResolvedTargetWorldPosition()
+        {
+            return TargetWorldPosition();
+        }
+
+        public string PhaseName
+        {
+            get { return phase.ToString(); }
         }
 
         private void UpdateButtonStates()
