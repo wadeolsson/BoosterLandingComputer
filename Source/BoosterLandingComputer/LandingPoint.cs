@@ -95,7 +95,17 @@ namespace BoosterLandingComputer
         public static List<LandingPoint> ForVessel(Vessel target)
         {
             var points = new List<LandingPoint>();
-            if (target == null) return points;
+            ForVessel(target, points);
+            return points;
+        }
+
+        // Fills a caller-owned list instead of returning a new one. The guidance loop re-resolves
+        // its target every physics tick, and a list allocated there is a list allocated fifty
+        // times a second for the length of a descent.
+        public static void ForVessel(Vessel target, List<LandingPoint> points)
+        {
+            points.Clear();
+            if (target == null) return;
 
             if (target.loaded)
             {
@@ -105,11 +115,11 @@ namespace BoosterLandingComputer
                     if (marker == null || marker.vessel != target) continue;
                     points.Add(marker.ToLandingPoint());
                 }
-                return points;
+                return;
             }
 
             ProtoVessel proto = target.protoVessel;
-            if (proto == null) return points;
+            if (proto == null) return;
 
             for (int i = 0; i < proto.protoPartSnapshots.Count; i++)
             {
@@ -126,8 +136,6 @@ namespace BoosterLandingComputer
                     }
                 }
             }
-
-            return points;
         }
 
         // Reads a marker out of a saved module snapshot. A marker that has never been loaded

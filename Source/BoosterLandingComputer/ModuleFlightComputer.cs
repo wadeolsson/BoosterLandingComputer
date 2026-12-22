@@ -30,6 +30,20 @@ namespace BoosterLandingComputer
         [KSPField(isPersistant = true)]
         public string targetName = "KSC Pad";
 
+        // A target can be either a fixed place or a *reference* to a marker on another vessel.
+        // The three coordinates above stay the resolved answer either way -- a tracked marker
+        // rewrites them every tick -- so all the guidance maths downstream is unchanged and
+        // simply reads a target that happens to move.
+        //
+        // This is what a droneship under way and a marker riding a robotic arm both need. A
+        // snapshot taken when the player pressed the button is wrong by the time the vehicle
+        // arrives, and in the arm's case wrong by the time the catch happens.
+        [KSPField(isPersistant = true)]
+        public string targetVesselId = "";
+
+        [KSPField(isPersistant = true)]
+        public string targetPointName = "";
+
         [KSPField(guiActive = true, guiName = "BLC Phase")]
         public string phaseReadout = "Idle";
 
@@ -41,6 +55,11 @@ namespace BoosterLandingComputer
 
         private Phase phase = Phase.Idle;
         private Phase lastPhase = Phase.Idle;
+        private bool trackedTargetLive;
+        private bool trackedTargetLostWarned;
+        private Guid parsedTargetVesselId = Guid.Empty;
+        private string parsedTargetVesselIdSource = "";
+        private readonly List<LandingPoint> markerScratch = new List<LandingPoint>();
         private double boostbackStartTime;
         private double bestBoostbackMiss = double.MaxValue;
         private BoostbackStage boostbackStage = BoostbackStage.Reorient;
@@ -279,8 +298,178 @@ namespace BoosterLandingComputer
             ApplyTarget(vessel.latitude, vessel.longitude, altitude, "Marked Spot");
         }
 
+        // Cycles through the markers on whatever vessel is currently targeted. Cycling rather
+        // than opening a chooser is a deliberate trade: KSP's part menu can hold a button but
+        // not a list, and a tower with several catch points is still only a few presses away.
+        // The readout names the selected point, so there is no guessing which one is armed.
+        [KSPEvent(guiActive = true, guiName = "BLC Target: Next Marker")]
+        public void SetTargetMarker()
+        {
+            Vessel target = vessel.targetObject?.GetVessel();
+            if (target == null)
+            {
+                PostTargetRefusal("no vessel targeted -- select one first.");
+                return;
+            }
+            if (target == vessel)
+            {
+                PostTargetRefusal("cannot land on itself.");
+                return;
+            }
+            if (target.mainBody != vessel.mainBody)
+            {
+                PostTargetRefusal($"{target.vesselName} is at {target.mainBody.bodyName}, not {vessel.mainBody.bodyName}.");
+                return;
+            }
+
+            List<LandingPoint> points = LandingPointCatalog.ForVessel(target);
+            if (points.Count == 0)
+            {
+                PostTargetRefusal($"{target.vesselName} has no markers the computer can see.");
+                return;
+            }
+
+            // Keepout volumes and divert points are not destinations; offering them here would
+            // let a player arm a target that means the opposite of "go there".
+            List<LandingPoint> destinations = new List<LandingPoint>();
+            for (int i = 0; i < points.Count; i++)
+            {
+                MarkerRole role = points[i].Role;
+                if (role == MarkerRole.Catch || role == MarkerRole.Hold || role == MarkerRole.Gate)
+                {
+                    destinations.Add(points[i]);
+                }
+            }
+
+            if (destinations.Count == 0)
+            {
+                PostTargetRefusal($"{target.vesselName} has markers, but none that can be flown to.");
+                return;
+            }
+
+            int next = 0;
+            for (int i = 0; i < destinations.Count; i++)
+            {
+                if (destinations[i].PointName == targetPointName
+                    && targetVesselId == target.id.ToString())
+                {
+                    next = (i + 1) % destinations.Count;
+                    break;
+                }
+            }
+
+            ApplyMarkerTarget(destinations[next], target);
+        }
+
+        private void ApplyMarkerTarget(LandingPoint point, Vessel owner)
+        {
+            targetVesselId = owner.id.ToString();
+            targetPointName = point.PointName;
+            trackedTargetLive = point.Live;
+            trackedTargetLostWarned = false;
+
+            targetLatitude = point.Latitude;
+            targetLongitude = point.Longitude;
+            targetAltitude = point.Altitude;
+            targetName = point.DisplayName;
+            UpdateTargetReadout();
+
+            string tracking = point.Live ? "tracking" : "last known position";
+            ScreenMessages.PostScreenMessage(
+                $"BLC target: {point.DisplayName} ({tracking})",
+                5f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        // Re-resolves a tracked marker into the working coordinates. Called every tick, so a
+        // marker that moves -- a droneship making way, an arm swinging out -- stays the thing
+        // the vehicle is actually flying at.
+        //
+        // When the owning vessel is unloaded the catalog returns its saved snapshot, which is
+        // the right answer for a barge sitting still and a stale one for a barge under power.
+        // Nothing can be done about that from here: an unloaded vessel is not being simulated.
+        // The readout says which it is so the distinction is at least visible.
+        private void RefreshTrackedTarget()
+        {
+            if (string.IsNullOrEmpty(targetVesselId) || string.IsNullOrEmpty(targetPointName)) return;
+
+            Vessel owner = FindTargetVessel();
+            if (owner == null || owner.mainBody != vessel.mainBody)
+            {
+                // The vessel is gone -- recovered, destroyed, or at another body. The last
+                // resolved coordinates stand, because a vehicle mid-descent needs somewhere to
+                // go, and the spot the target used to occupy is the best guess available.
+                WarnTrackedTargetLost("target vessel is no longer there");
+                return;
+            }
+
+            LandingPointCatalog.ForVessel(owner, markerScratch);
+
+            for (int i = 0; i < markerScratch.Count; i++)
+            {
+                if (markerScratch[i].PointName != targetPointName) continue;
+
+                LandingPoint point = markerScratch[i];
+                targetLatitude = point.Latitude;
+                targetLongitude = point.Longitude;
+                targetAltitude = point.Altitude;
+                targetName = point.DisplayName;
+                trackedTargetLive = point.Live;
+                return;
+            }
+
+            WarnTrackedTargetLost($"{targetPointName} is no longer reported by {owner.vesselName}");
+        }
+
+        private void WarnTrackedTargetLost(string reason)
+        {
+            trackedTargetLive = false;
+            if (trackedTargetLostWarned) return;
+
+            trackedTargetLostWarned = true;
+            ScreenMessages.PostScreenMessage(
+                $"BLC: {reason}. Holding its last known position.",
+                8f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        // The id is parsed once per distinct string rather than once per tick: parsing a Guid
+        // by catching the failure is expensive, and this runs inside the physics loop.
+        private Vessel FindTargetVessel()
+        {
+            if (parsedTargetVesselIdSource != targetVesselId)
+            {
+                parsedTargetVesselIdSource = targetVesselId;
+                try
+                {
+                    parsedTargetVesselId = new Guid(targetVesselId);
+                }
+                catch (FormatException)
+                {
+                    parsedTargetVesselId = Guid.Empty;
+                }
+                catch (OverflowException)
+                {
+                    parsedTargetVesselId = Guid.Empty;
+                }
+            }
+
+            if (parsedTargetVesselId == Guid.Empty) return null;
+
+            List<Vessel> all = FlightGlobals.Vessels;
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i] != null && all[i].id == parsedTargetVesselId) return all[i];
+            }
+            return null;
+        }
+
         private void ApplyTarget(double latitude, double longitude, double altitude, string name)
         {
+            // Setting a fixed target drops any marker being tracked -- otherwise the next
+            // tick's refresh would quietly overwrite the coordinates just chosen.
+            targetVesselId = "";
+            targetPointName = "";
+            trackedTargetLive = false;
+
             targetLatitude = latitude;
             targetLongitude = longitude;
             targetAltitude = altitude;
@@ -312,9 +501,16 @@ namespace BoosterLandingComputer
         {
             if (vessel == null) { targetReadout = targetName; return; }
             double missKm = HorizontalMissToTarget(vessel.GetWorldPos3D()).magnitude / 1000.0;
-            targetReadout = missKm >= 1.0
-                ? $"{targetName} ({missKm:F1} km)"
-                : $"{targetName} ({missKm * 1000.0:F0} m)";
+            string distance = missKm >= 1.0
+                ? $"{missKm:F1} km"
+                : $"{missKm * 1000.0:F0} m";
+
+            // Whether the target is being tracked live or held from a snapshot changes how much
+            // the number above can be trusted, so it is shown rather than inferred.
+            bool tracking = !string.IsNullOrEmpty(targetVesselId);
+            string suffix = tracking ? (trackedTargetLive ? ", tracking" : ", last known") : "";
+
+            targetReadout = $"{targetName} ({distance}{suffix})";
         }
 
         public override void OnStart(StartState state)
@@ -352,6 +548,11 @@ namespace BoosterLandingComputer
             try
             {
                 bool enteringPhase = phase != lastPhase;
+
+                // Ahead of everything else: a tracked marker may have moved since last tick,
+                // and every phase below is entitled to the current answer rather than one
+                // that was true when the player pressed the button.
+                RefreshTrackedTarget();
 
                 // Once per tick, ahead of the phases, so every phase and the telemetry log see
                 // the same figures rather than each recomputing its own.

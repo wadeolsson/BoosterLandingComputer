@@ -56,14 +56,39 @@ namespace BoosterLandingComputer
 
         private bool renderersHidden;
 
+        // Both of these are read once per marker per physics tick by a vehicle resolving its
+        // target. Recomputing them there would mean an Enum.Parse and a fresh string fifty
+        // times a second each, so they are resolved once and refreshed only when their input
+        // actually changes.
+        private MarkerRole cachedRole;
+        private bool roleCached;
+        private string cachedPointName;
+        private float cachedPointNumber = float.NaN;
+
         public MarkerRole Role
         {
-            get { return LandingPointCatalog.ParseRole(role); }
+            get
+            {
+                if (!roleCached)
+                {
+                    cachedRole = LandingPointCatalog.ParseRole(role);
+                    roleCached = true;
+                }
+                return cachedRole;
+            }
         }
 
         public string PointName
         {
-            get { return ComposePointName(Role, pointNumber); }
+            get
+            {
+                if (cachedPointName == null || cachedPointNumber != pointNumber)
+                {
+                    cachedPointNumber = pointNumber;
+                    cachedPointName = ComposePointName(Role, pointNumber);
+                }
+                return cachedPointName;
+            }
         }
 
         public static string ComposePointName(MarkerRole role, float number)
@@ -155,7 +180,10 @@ namespace BoosterLandingComputer
             approachHeading = ComputeApproachHeading(position, body);
             positionRecorded = true;
 
-            pointReadout = PointName;
+            // Assigned only when it actually differs: this runs in the per-tick path, and
+            // string comparison is cheaper than the string churn of reassigning regardless.
+            string name = PointName;
+            if (pointReadout != name) pointReadout = name;
         }
 
         // The compass bearing the part's nose points along, which a vehicle reads as the
