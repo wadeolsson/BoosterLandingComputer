@@ -76,6 +76,7 @@ namespace BoosterLandingComputer
         private bool trackedTargetLostWarned;
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
+        private bool captured;
         private bool approachFeasibilityWarned;
         private readonly List<string> route = new List<string>();
         private string routeSource = "";
@@ -248,6 +249,7 @@ namespace BoosterLandingComputer
             lowPropellantWarned = false;
             thrustStarvationWarned = false;
             approachFeasibilityWarned = false;
+            captured = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -664,6 +666,7 @@ namespace BoosterLandingComputer
             if (state == StartState.Editor) return;
 
             CatchNet.Register(this);
+            GameEvents.onPartCouple.Add(OnPartCouple);
             UpdateButtonStates();
 
             if (computerActive)
@@ -678,8 +681,42 @@ namespace BoosterLandingComputer
         private void OnDestroy()
         {
             CatchNet.Unregister(this);
+            GameEvents.onPartCouple.Remove(OnPartCouple);
             if (vessel != null) vessel.OnFlyByWire -= GuidanceUpdate;
             logger.Close();
+        }
+
+        // Being caught looks like a docking event, because that is what it is: the grapple
+        // welds the booster and the tower into one vessel. The moment that happens the computer
+        // has to let go -- a guidance law still commanding throttle and attitude while bolted
+        // to a tower is fighting the structure holding it, and it is the structure that loses.
+        //
+        // Any coupling counts, not only a grapple. If this vehicle has become part of something
+        // else by any means, it is no longer flying itself.
+        private void OnPartCouple(GameEvents.FromToAction<Part, Part> action)
+        {
+            if (!computerActive) return;
+            if (action.from == null || action.to == null) return;
+            if (action.from.vessel != vessel && action.to.vessel != vessel) return;
+
+            captured = true;
+
+            // Logged before stopping, because StopComputer closes the log -- without this the
+            // one row that says a catch happened would never be written, and the review tool
+            // would read a successful catch as an abandoned flight.
+            try
+            {
+                LogTelemetry(lastCommandedThrottle);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[BLC] Could not log the capture sample: " + e.Message);
+            }
+
+            ScreenMessages.PostScreenMessage(
+                "BLC: captured. Releasing control.",
+                8f, ScreenMessageStyle.UPPER_CENTER);
+            StopComputer();
         }
 
         // What ground equipment is allowed to ask about an inbound vehicle. Exposed as methods
@@ -802,7 +839,10 @@ namespace BoosterLandingComputer
                 // recording it ends the guesswork over how a log finished. Without it a flight
                 // that touched down and one whose log simply stopped are the same few numbers,
                 // and the difference had to be inferred from height and descent rate.
-                Situation = vessel.situation.ToString()
+                // CAPTURED is not one of KSP's situations, and it is the only outcome that
+                // distinguishes a catch from a landing in the log -- which is what the review
+                // tool grades on.
+                Situation = captured ? "CAPTURED" : vessel.situation.ToString()
             });
         }
 

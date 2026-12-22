@@ -62,7 +62,12 @@ def grade(rows):
     # Logs written since the situation column arrived say outright whether the
     # vehicle was still flying, so they need no guessing.
     situation = (last.get("situation") or "").strip()
-    if situation in ("LANDED", "SPLASHED"):
+    if situation == "CAPTURED":
+        # A catch, written by the computer itself when the grapple welded it to
+        # whatever caught it. The only outcome here the vehicle does not reach
+        # under its own power, and the only one where the ground met it halfway.
+        outcome = "CAUGHT"
+    elif situation in ("LANDED", "SPLASHED"):
         outcome = "LANDED" if descent <= SURVIVABLE_TOUCHDOWN_SPEED else "HARD LANDING"
     elif situation:
         outcome = "CRASHED" if height <= NEAR_GROUND_METRES else "INCOMPLETE"
@@ -193,7 +198,8 @@ def main():
         outcome, _, descent, miss, _ = grade(rows)
         notes = diagnose(rows)
         tally[outcome] = tally.get(outcome, 0) + 1
-        if outcome.startswith("LANDED") and miss <= PRECISION_LANDING_METRES:
+        if (outcome == "CAUGHT" or outcome.startswith("LANDED")) \
+                and miss <= PRECISION_LANDING_METRES:
             precise += 1
         print("%-17s %-13s %8.1fm %8.1f %7.1f  %s" % (
             os.path.basename(path)[:17], outcome, miss, descent,
@@ -202,7 +208,7 @@ def main():
     print("\n%d flights scored" % scored)
     for outcome in sorted(tally):
         print("  %-13s %d" % (outcome, tally[outcome]))
-    print("  %-13s %d  (landed within %.0f m)" % ("precise", precise, PRECISION_LANDING_METRES))
+    print("  %-13s %d  (landed or caught within %.0f m)" % ("precise", precise, PRECISION_LANDING_METRES))
 
 
 if __name__ == "__main__":
