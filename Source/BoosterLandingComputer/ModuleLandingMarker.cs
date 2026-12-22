@@ -31,6 +31,22 @@ namespace BoosterLandingComputer
         [UI_FloatRange(minValue = 0f, maxValue = 300f, stepIncrement = 5f)]
         public float holdSeconds = 0f;
 
+        // A gate or a hold is usually wanted in open air, not bolted to the structure -- a
+        // booster told to wait 300 m up needs a point 300 m up, and nobody wants to build a
+        // 300 m mast to hang one on. The part stays where it is mounted; the point it reports
+        // sits this far above it.
+        [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Height Above Part", guiUnits = "m")]
+        [UI_FloatEdit(minValue = 0f, maxValue = 2000f, incrementLarge = 100f,
+            incrementSmall = 10f, incrementSlide = 1f, sigFigs = 0)]
+        public float altitudeOffset = 0f;
+
+        // A timed hold is a guess at how long the ground will need. This is the alternative:
+        // wait however long it takes and continue only when something clears the vehicle to.
+        // That is the difference between a schedule and a handshake.
+        [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Wait For Release")]
+        [UI_Toggle(enabledText = "Yes", disabledText = "No")]
+        public bool waitForRelease = false;
+
         [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Keepout Radius", guiUnits = "m")]
         [UI_FloatRange(minValue = 5f, maxValue = 250f, stepIncrement = 5f)]
         public float keepoutRadius = 25f;
@@ -123,6 +139,10 @@ namespace BoosterLandingComputer
             MarkerRole parsedRole = Role;
 
             Fields["holdSeconds"].guiActiveEditor = parsedRole == MarkerRole.Hold;
+            Fields["waitForRelease"].guiActiveEditor = parsedRole == MarkerRole.Hold;
+            Fields["altitudeOffset"].guiActiveEditor = parsedRole == MarkerRole.Gate
+                || parsedRole == MarkerRole.Hold
+                || parsedRole == MarkerRole.Divert;
             Fields["keepoutRadius"].guiActiveEditor = parsedRole == MarkerRole.Keepout;
 
             BaseField visibility = Fields["showInFlight"];
@@ -176,7 +196,9 @@ namespace BoosterLandingComputer
 
             markerLatitude = body.GetLatitude(position);
             markerLongitude = body.GetLongitude(position);
-            markerAltitude = body.GetAltitude(position);
+            // The offset is folded in here rather than at the reader, so a point means the same
+            // thing whether it was read live or out of a save.
+            markerAltitude = body.GetAltitude(position) + altitudeOffset;
             approachHeading = ComputeApproachHeading(position, body);
             positionRecorded = true;
 
@@ -228,6 +250,7 @@ namespace BoosterLandingComputer
                 Altitude = markerAltitude,
                 ApproachHeading = approachHeading,
                 HoldSeconds = holdSeconds,
+                WaitForRelease = waitForRelease,
                 KeepoutRadius = keepoutRadius,
                 Live = true
             };

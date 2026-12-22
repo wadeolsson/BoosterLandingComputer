@@ -55,6 +55,7 @@ namespace BoosterLandingComputer
         public double ApproachHeading;
 
         public float HoldSeconds;
+        public bool WaitForRelease;
         public float KeepoutRadius;
 
         // True when read from a loaded part's transform, false when read from a saved snapshot.
@@ -159,6 +160,7 @@ namespace BoosterLandingComputer
             point.Altitude = ReadDouble(snapshot, "markerAltitude", 0.0);
             point.ApproachHeading = ReadDouble(snapshot, "approachHeading", -1.0);
             point.HoldSeconds = ReadFloat(snapshot, "holdSeconds", 0f);
+            point.WaitForRelease = ReadBool(snapshot, "waitForRelease");
             point.KeepoutRadius = ReadFloat(snapshot, "keepoutRadius", 0f);
             point.Live = false;
             return true;

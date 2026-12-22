@@ -6,7 +6,7 @@ namespace BoosterLandingComputer
 {
     public class ModuleFlightComputer : PartModule
     {
-        private enum Phase { Idle, Boostback, Coast, EntryBurn, LandingBurn, Touchdown }
+        private enum Phase { Idle, Boostback, Coast, EntryBurn, Approach, LandingBurn, Touchdown }
 
         // Boostback was committing full throttle the instant it decided to burn, regardless of
         // whether HoldDirection had actually gotten the nose pointed there yet -- real impulse
@@ -44,6 +44,20 @@ namespace BoosterLandingComputer
         [KSPField(isPersistant = true)]
         public string targetPointName = "";
 
+        // The approach route: the names of the points to fly through, in order, ending with the
+        // destination. Stored as one delimited string because KSPField persists scalars, not
+        // lists, and resolved by name every tick rather than cached as coordinates -- a gate on
+        // a robotic arm is as entitled to move as a catch point is.
+        [KSPField(isPersistant = true)]
+        public string routePointNames = "";
+
+        [KSPField(isPersistant = true)]
+        public int routeIndex = 0;
+
+        [KSPField(isPersistant = true, guiActive = true, guiName = "BLC Follow Gates")]
+        [UI_Toggle(enabledText = "Yes", disabledText = "No")]
+        public bool followGates = true;
+
         [KSPField(guiActive = true, guiName = "BLC Phase")]
         public string phaseReadout = "Idle";
 
@@ -53,12 +67,21 @@ namespace BoosterLandingComputer
         [KSPField(guiActive = true, guiName = "BLC Target")]
         public string targetReadout = "KSC Pad";
 
+        [KSPField(guiActive = true, guiName = "BLC Route")]
+        public string routeReadout = "Direct";
+
         private Phase phase = Phase.Idle;
         private Phase lastPhase = Phase.Idle;
         private bool trackedTargetLive;
         private bool trackedTargetLostWarned;
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
+        private bool approachFeasibilityWarned;
+        private readonly List<string> route = new List<string>();
+        private string routeSource = "";
+        private double holdStartedAt = -1.0;
+        private bool holdReleased;
+        private LandingPoint activeWaypoint;
         private readonly List<LandingPoint> markerScratch = new List<LandingPoint>();
         private double boostbackStartTime;
         private double bestBoostbackMiss = double.MaxValue;
@@ -185,6 +208,27 @@ namespace BoosterLandingComputer
         private const double TouchdownVerticalSpeed = 0.5;
         private const double TouchdownHeight = 5.0;
 
+        // Approach: flying a route of gates and holds, which is a different problem from the
+        // descent phases above. Those are all about shedding energy on the way down and never
+        // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
+        // so the vertical law here commands an altitude rather than a braking profile, and the
+        // lateral law is a plain position-and-velocity controller rather than ZEM/ZEV, which is
+        // built around a fixed time-to-go that a station-keeping vehicle does not have.
+        private const double GateCaptureRadius = 60.0;
+        private const double HoldCaptureRadius = 12.0;
+        private const double ApproachAltitudeKp = 0.35;
+        private const double ApproachMaxClimbSpeed = 20.0;
+        // 35, not the 18 this started at. Simulating the vertical law over a 2800 m handoff at
+        // -200 m/s showed 18 m/s costing 47 seconds of full-throttle-equivalent burn against 36
+        // at 35 m/s -- a fifth of the propellant budget spent purely on descending slowly. The
+        // law still arrests cleanly at 50; it first fails to at 80, so this keeps real headroom.
+        private const double ApproachMaxDescentSpeed = 35.0;
+        private const double ApproachVerticalKp = 1.6;
+        private const double ApproachLateralKp = 0.12;
+        private const double ApproachLateralKd = 0.75;
+        private const double ApproachMaxTiltDegrees = 25.0;
+        private const double ApproachMaxApproachSpeed = 45.0;
+
         // Propellant margin. The burn the solver is about to commit to is only real if there
         // is propellant to pay for it, so the two numbers are compared directly: seconds of
         // burn left in the tanks against seconds of burn the stop requires. The factor is the
@@ -203,6 +247,7 @@ namespace BoosterLandingComputer
             boostbackStartTime = Planetarium.GetUniversalTime();
             lowPropellantWarned = false;
             thrustStarvationWarned = false;
+            approachFeasibilityWarned = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -361,6 +406,79 @@ namespace BoosterLandingComputer
             ApplyMarkerTarget(destinations[next], target);
         }
 
+        // The route is every gate on the owning vessel in ascending number order, then the
+        // destination. Ordering by the number the player dialled in is the whole mechanism:
+        // "Gate 1, Gate 2, then Catch 1" is authored by placing three parts and setting two
+        // sliders, with no sequencing UI to build or learn.
+        //
+        // One limitation worth stating plainly: gates belong to a vessel, not to a particular
+        // catch point, so a tower with two catch points shares one corridor between them. That
+        // is fine for a tower and wrong for a barge with pads at both ends; binding gates to a
+        // destination is the obvious next move if it starts to bite.
+        private void BuildRoute(LandingPoint destination, Vessel owner)
+        {
+            route.Clear();
+
+            // Flying *to* a gate is a legitimate thing to ask for, and in that case the gate is
+            // the destination rather than something on the way to one.
+            if (followGates && destination.Role != MarkerRole.Gate)
+            {
+                List<LandingPoint> points = LandingPointCatalog.ForVessel(owner);
+                points.Sort(CompareByPointName);
+
+                for (int i = 0; i < points.Count; i++)
+                {
+                    if (points[i].Role == MarkerRole.Gate) route.Add(points[i].PointName);
+                }
+            }
+
+            route.Add(destination.PointName);
+
+            routeIndex = 0;
+            routePointNames = string.Join("|", route.ToArray());
+            routeSource = routePointNames;
+            holdStartedAt = -1.0;
+            holdReleased = false;
+            approachFeasibilityWarned = false;
+        }
+
+        private static int CompareByPointName(LandingPoint a, LandingPoint b)
+        {
+            return string.CompareOrdinal(a.PointName, b.PointName);
+        }
+
+        // Rebuilt from the persisted string after a load, so a route survives a save in the
+        // middle of an approach.
+        private void EnsureRouteParsed()
+        {
+            if (routeSource == routePointNames) return;
+
+            routeSource = routePointNames;
+            route.Clear();
+            if (string.IsNullOrEmpty(routePointNames)) return;
+
+            string[] parts = routePointNames.Split('|');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(parts[i])) route.Add(parts[i]);
+            }
+        }
+
+        // True while there is still a gate or hold to fly before the destination.
+        private bool HasPendingWaypoints
+        {
+            get
+            {
+                EnsureRouteParsed();
+                return routeIndex < route.Count - 1;
+            }
+        }
+
+        private Phase NextDescentPhase()
+        {
+            return HasPendingWaypoints ? Phase.Approach : Phase.LandingBurn;
+        }
+
         private void ApplyMarkerTarget(LandingPoint point, Vessel owner)
         {
             targetVesselId = owner.id.ToString();
@@ -374,9 +492,12 @@ namespace BoosterLandingComputer
             targetName = point.DisplayName;
             UpdateTargetReadout();
 
+            BuildRoute(point, owner);
+
             string tracking = point.Live ? "tracking" : "last known position";
+            string via = route.Count > 1 ? $" via {route.Count - 1} gate(s)" : "";
             ScreenMessages.PostScreenMessage(
-                $"BLC target: {point.DisplayName} ({tracking})",
+                $"BLC target: {point.DisplayName} ({tracking}){via}",
                 5f, ScreenMessageStyle.UPPER_CENTER);
         }
 
@@ -470,6 +591,14 @@ namespace BoosterLandingComputer
             targetPointName = "";
             trackedTargetLive = false;
 
+            // A fixed place has no gates and no holds -- there is nothing on the way to it.
+            route.Clear();
+            routePointNames = "";
+            routeSource = "";
+            routeIndex = 0;
+            holdStartedAt = -1.0;
+            holdReleased = false;
+
             targetLatitude = latitude;
             targetLongitude = longitude;
             targetAltitude = altitude;
@@ -495,6 +624,22 @@ namespace BoosterLandingComputer
         {
             double terrain = vessel.mainBody.TerrainAltitude(latitude, longitude);
             return vessel.mainBody.ocean ? Math.Max(terrain, 0.0) : terrain;
+        }
+
+        private void UpdateRouteReadout()
+        {
+            EnsureRouteParsed();
+
+            if (route.Count <= 1)
+            {
+                routeReadout = "Direct";
+                return;
+            }
+
+            int leg = Math.Min(routeIndex + 1, route.Count);
+            string holding = holdStartedAt >= 0.0 ? " (holding)" : "";
+            string current = route[Math.Min(Math.Max(routeIndex, 0), route.Count - 1)];
+            routeReadout = $"{leg}/{route.Count} {current}{holding}";
         }
 
         private void UpdateTargetReadout()
@@ -584,6 +729,9 @@ namespace BoosterLandingComputer
                     case Phase.EntryBurn:
                         RunEntryBurn(ctrl, enteringPhase);
                         break;
+                    case Phase.Approach:
+                        RunApproach(ctrl, enteringPhase);
+                        break;
                     case Phase.LandingBurn:
                         RunLandingBurn(ctrl, enteringPhase);
                         break;
@@ -606,6 +754,7 @@ namespace BoosterLandingComputer
 
                 lastPhase = phase;
                 phaseReadout = phase.ToString();
+                UpdateRouteReadout();
                 UpdateTargetReadout();
                 LogTelemetry(ctrl.mainThrottle);
             }
@@ -817,7 +966,7 @@ namespace BoosterLandingComputer
 
             if (height <= CoastHeightForLandingBurn && vessel.verticalSpeed < 0)
             {
-                phase = Phase.LandingBurn;
+                phase = NextDescentPhase();
             }
         }
 
@@ -924,6 +1073,238 @@ namespace BoosterLandingComputer
             {
                 phase = Phase.Touchdown;
             }
+        }
+
+        // Flies the route: to each gate in turn, holding station at any hold point, then hands
+        // the final descent to the landing burn.
+        //
+        // The vertical law commands an *altitude* rather than a braking profile, which is the
+        // difference between an approach and a descent: a vehicle on an approach may need to
+        // climb, and at a hold point needs to stay exactly where it is for as long as it is
+        // told to. That is also what makes a hold worth having -- a booster that can wait for
+        // the arms turns a split-second rendezvous into a handshake with slack in it, at the
+        // cost of the propellant to hover.
+        private void RunApproach(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            if (!ResolveActiveWaypoint())
+            {
+                // Nothing to fly to. Falling through to the landing burn is the safe failure:
+                // it aims at the destination coordinates, which are always populated.
+                phase = Phase.LandingBurn;
+                return;
+            }
+
+            Vector3d waypointPosition = activeWaypoint.WorldPosition(vessel.mainBody);
+            Vector3d vesselPosition = vessel.GetWorldPos3D();
+            Vector3d radial = LocalRadial();
+            Vector3d gravity = vessel.graviticAcceleration;
+            double maxThrustAccel = EstimateMaxThrustAccel();
+
+            Vector3d offset = waypointPosition - vesselPosition;
+            Vector3d lateralOffset = Vector3d.Exclude(radial, offset);
+            Vector3d lateralVelocity = Vector3d.Exclude(radial, vessel.srf_velocity);
+            double altitudeError = activeWaypoint.Altitude - vessel.altitude;
+
+            // --- Vertical: command a rate toward the waypoint's altitude, then an acceleration
+            // toward that rate. Clamped, because an unclamped proportional term a kilometre
+            // below a gate asks for a climb rate no booster should be making that close in.
+            double desiredVerticalSpeed = Clamp(ApproachAltitudeKp * altitudeError,
+                -ApproachMaxDescentSpeed, ApproachMaxClimbSpeed);
+
+            // Descending, cap the rate at what this vehicle can still arrest before the
+            // waypoint (v^2 = 2*a*h, on the thrust left over after holding itself up). Without
+            // this the proportional term alone is safe but wasteful: it saturates the throttle
+            // the moment the vehicle is a few m/s fast, which from kilometres up means braking
+            // to a crawl far too early and paying for the whole descent in propellant. With it,
+            // the vehicle comes down as fast as it can still stop.
+            if (altitudeError < 0.0)
+            {
+                double availableDecel = Math.Max(maxThrustAccel - gravity.magnitude, 0.1);
+                double arrestable = Math.Sqrt(2.0 * availableDecel * (-altitudeError)
+                    / LandingBurnDecelSafetyMargin);
+                desiredVerticalSpeed = Math.Max(desiredVerticalSpeed, -arrestable);
+            }
+            double verticalAccelCmd = ApproachVerticalKp * (desiredVerticalSpeed - vessel.verticalSpeed);
+
+            // Never command downward thrust: the floor is free fall.
+            verticalAccelCmd = Math.Max(verticalAccelCmd, -gravity.magnitude);
+            Vector3d verticalThrustAccel = radial * verticalAccelCmd - gravity;
+
+            // --- Lateral: position and velocity, with the closing speed capped so the vehicle
+            // does not arrive at a gate faster than it can stop. A hold point reached at 80 m/s
+            // is a hold point flown straight through.
+            Vector3d desiredLateralVelocity = lateralOffset * ApproachLateralKp;
+            double desiredSpeed = desiredLateralVelocity.magnitude;
+            if (desiredSpeed > ApproachMaxApproachSpeed)
+            {
+                desiredLateralVelocity *= ApproachMaxApproachSpeed / desiredSpeed;
+            }
+
+            Vector3d lateralThrustAccel = (desiredLateralVelocity - lateralVelocity) * ApproachLateralKd;
+
+            // --- Combine by tilting off the vertical axis, bounded, as every other powered
+            // phase here does. Same reason as the landing burn: a vector sum lets lateral claim
+            // the whole thrust budget whenever vertical happens to want little, which swings the
+            // vehicle flat at exactly the wrong moment.
+            Vector3d primaryDirection = verticalThrustAccel.magnitude > 1e-3
+                ? verticalThrustAccel.normalized
+                : radial;
+            Vector3d lateralDirection = SafeNormalized(Vector3d.Exclude(primaryDirection, lateralThrustAccel));
+
+            double maxTiltWeight = Math.Tan(ApproachMaxTiltDegrees * Math.PI / 180.0);
+            double desiredTiltWeight = maxThrustAccel > 0 ? lateralThrustAccel.magnitude / maxThrustAccel : 0.0;
+            double tiltWeight = Math.Min(desiredTiltWeight, maxTiltWeight);
+
+            Vector3d burnDirection = primaryDirection + tiltWeight * lateralDirection;
+            double requiredAccelMagnitude = verticalThrustAccel.magnitude * Math.Sqrt(1.0 + tiltWeight * tiltWeight);
+
+            if (requiredAccelMagnitude > 1e-3 && maxThrustAccel > 0 && burnDirection.magnitude > 1e-6)
+            {
+                HoldDirection(burnDirection, enteringPhase);
+                ctrl.mainThrottle = Mathf.Clamp01((float)(requiredAccelMagnitude / maxThrustAccel));
+            }
+            else
+            {
+                HoldDirection(radial, enteringPhase);
+                ctrl.mainThrottle = 0f;
+            }
+
+            WarnIfApproachUnarrestable(altitudeError, maxThrustAccel, gravity.magnitude);
+            AdvanceRouteIfArrived(offset.magnitude);
+        }
+
+        // A gated approach asks the vehicle to stop in mid-air, which a booster with barely
+        // more thrust than weight cannot do from a fast descent however well it is flown.
+        // Simulation puts the floor near TWR 1.8 for a handoff at 2800 m and -200 m/s.
+        //
+        // This warns rather than acts. Changing the descent law out from under a vehicle that
+        // is already committed is its own hazard, and the one time it would matter most is the
+        // time it is least tested -- so the same line as the propellant guard is taken: say so
+        // loudly, once, and leave the decision with the player until this has flown.
+        private void WarnIfApproachUnarrestable(double altitudeError, double maxThrustAccel,
+            double gravityMagnitude)
+        {
+            if (approachFeasibilityWarned) return;
+            if (altitudeError >= 0.0 || vessel.verticalSpeed >= 0.0) return;
+
+            double availableDecel = maxThrustAccel - gravityMagnitude;
+            if (availableDecel <= 0.0)
+            {
+                approachFeasibilityWarned = true;
+                ScreenMessages.PostScreenMessage(
+                    "BLC: cannot hover -- thrust is below weight. The approach will not stop.",
+                    10f, ScreenMessageStyle.UPPER_CENTER);
+                return;
+            }
+
+            double arrestable = Math.Sqrt(2.0 * availableDecel * (-altitudeError));
+            if (-vessel.verticalSpeed <= arrestable) return;
+
+            approachFeasibilityWarned = true;
+            ScreenMessages.PostScreenMessage(
+                $"BLC: descending at {-vessel.verticalSpeed:F0} m/s with only {arrestable:F0} m/s "
+                + "arrestable before the waypoint -- the approach cannot be flown as planned.",
+                10f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        // Decides when this leg is done. A gate is a doorway -- being near it is passing
+        // through it. A hold is a destination, so it wants a tighter radius and then a wait.
+        private void AdvanceRouteIfArrived(double distance)
+        {
+            if (activeWaypoint.Role == MarkerRole.Hold)
+            {
+                if (distance > HoldCaptureRadius) return;
+
+                double now = Planetarium.GetUniversalTime();
+                if (holdStartedAt < 0.0)
+                {
+                    holdStartedAt = now;
+                    string until = activeWaypoint.WaitForRelease
+                        ? "until released"
+                        : $"{activeWaypoint.HoldSeconds:F0}s";
+                    ScreenMessages.PostScreenMessage(
+                        $"BLC holding at {activeWaypoint.PointName} ({until}).",
+                        5f, ScreenMessageStyle.UPPER_CENTER);
+                }
+
+                // A hold set to wait for release does exactly that, for as long as it takes.
+                // Only an explicit clearance ends it -- a timer would turn the handshake back
+                // into the schedule it exists to replace.
+                if (!holdReleased)
+                {
+                    if (activeWaypoint.WaitForRelease) return;
+                    if (now - holdStartedAt < activeWaypoint.HoldSeconds) return;
+                }
+
+                ScreenMessages.PostScreenMessage(
+                    holdReleased
+                        ? $"BLC released from {activeWaypoint.PointName}, continuing."
+                        : $"BLC hold complete at {activeWaypoint.PointName}, continuing.",
+                    5f, ScreenMessageStyle.UPPER_CENTER);
+
+                AdvanceRoute();
+                return;
+            }
+
+            if (distance <= GateCaptureRadius) AdvanceRoute();
+        }
+
+        private void AdvanceRoute()
+        {
+            routeIndex++;
+            holdStartedAt = -1.0;
+            holdReleased = false;
+
+            if (!HasPendingWaypoints) phase = Phase.LandingBurn;
+        }
+
+        // Lets a hold end early. Exposed as a method as well as a button so ground equipment
+        // can clear a booster to continue once it is actually ready for it -- the handshake
+        // the hold exists to make possible.
+        public void ReleaseHold()
+        {
+            holdReleased = true;
+        }
+
+        [KSPEvent(guiActive = true, guiName = "BLC Release Hold")]
+        public void ReleaseHoldEvent()
+        {
+            if (phase != Phase.Approach || holdStartedAt < 0.0)
+            {
+                ScreenMessages.PostScreenMessage("BLC: not holding.", 4f, ScreenMessageStyle.UPPER_CENTER);
+                return;
+            }
+
+            ReleaseHold();
+        }
+
+        private bool ResolveActiveWaypoint()
+        {
+            EnsureRouteParsed();
+
+            if (routeIndex < 0 || routeIndex >= route.Count) return false;
+
+            Vessel owner = FindTargetVessel();
+            if (owner == null) return false;
+
+            LandingPointCatalog.ForVessel(owner, markerScratch);
+            string wanted = route[routeIndex];
+
+            for (int i = 0; i < markerScratch.Count; i++)
+            {
+                if (markerScratch[i].PointName != wanted) continue;
+                activeWaypoint = markerScratch[i];
+                return true;
+            }
+
+            return false;
+        }
+
+        private static double Clamp(double value, double min, double max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
         }
 
         private void RunTouchdown(FlightCtrlState ctrl)

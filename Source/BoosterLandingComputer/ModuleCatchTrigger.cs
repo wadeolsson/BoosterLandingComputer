@@ -62,6 +62,13 @@ namespace BoosterLandingComputer
         [UI_Toggle(enabledText = "Yes", disabledText = "No")]
         public bool canRefire = false;
 
+        // The other half of a hold. A booster parked at a hold point set to wait for release
+        // is waiting for exactly this: something on the ground deciding it is ready. Without
+        // it a hold can only ever time out, which is a schedule wearing a handshake's clothes.
+        [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Also Clears Hold")]
+        [UI_Toggle(enabledText = "Yes", disabledText = "No")]
+        public bool releaseHold = false;
+
         [KSPField(guiActive = true, guiName = "Trigger")]
         public string triggerReadout = "No traffic";
 
@@ -124,7 +131,7 @@ namespace BoosterLandingComputer
         [KSPEvent(guiActive = true, guiName = "Test Fire")]
         public void TestFire()
         {
-            Fire("test fire");
+            Fire("test fire", CatchNet.FindInboundTo(vessel));
         }
 
         private void FixedUpdate()
@@ -151,7 +158,7 @@ namespace BoosterLandingComputer
             // second.
             if (satisfied && !conditionWasTrue && (!hasFired || canRefire))
             {
-                Fire(DescribeCondition(measured));
+                Fire(DescribeCondition(measured), inbound);
             }
 
             conditionWasTrue = satisfied;
@@ -223,7 +230,7 @@ namespace BoosterLandingComputer
             triggerReadout = $"{value} / {threshold:F0} -- {state}";
         }
 
-        private void Fire(string because)
+        private void Fire(string because, ModuleFlightComputer inbound)
         {
             KSPActionGroup group;
             if (!TryParseActionGroup(out group))
@@ -237,8 +244,15 @@ namespace BoosterLandingComputer
             vessel.ActionGroups.SetGroup(group, true);
             hasFired = true;
 
+            string cleared = "";
+            if (releaseHold && inbound != null)
+            {
+                inbound.ReleaseHold();
+                cleared = $", cleared {inbound.vessel.vesselName}";
+            }
+
             ScreenMessages.PostScreenMessage(
-                $"{vessel.vesselName}: {actionGroup} fired ({because}).",
+                $"{vessel.vesselName}: {actionGroup} fired ({because}){cleared}.",
                 5f, ScreenMessageStyle.UPPER_LEFT);
         }
 
