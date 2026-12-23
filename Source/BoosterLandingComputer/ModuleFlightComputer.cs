@@ -91,6 +91,12 @@ namespace BoosterLandingComputer
         private bool rollFlipped;
         private bool rollFlipDecided;
 
+        // Signed, so a flight can be read. The unsigned error cannot tell a vehicle rotating
+        // steadily through alignment from one oscillating about it, and cannot show the latch
+        // reversing at all -- both look like the same bounded number. These two can.
+        private double rollSignedDegrees = 0.0;
+        private int rollFlipCount;
+
         private bool captureHoldSettled;
         private bool captureHoldPropellantWarned;
         private bool rollAlignmentEngaged;
@@ -303,6 +309,7 @@ namespace BoosterLandingComputer
             captureHoldSettled = false;
             rollFlipped = false;
             rollFlipDecided = false;
+            rollFlipCount = 0;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -947,6 +954,9 @@ namespace BoosterLandingComputer
                 RequiredBurnSeconds = requiredBurnSeconds,
                 RollAligning = rollAlignmentEngaged,
                 RollErrorDegrees = rollErrorDegrees,
+                RollSignedDegrees = rollSignedDegrees,
+                RollFlipped = rollFlipped,
+                RollFlipCount = rollFlipCount,
                 // Whether the vehicle is still flying is a fact the game already knows, and
                 // recording it ends the guesswork over how a log finished. Without it a flight
                 // that touched down and one whose log simply stopped are the same few numbers,
@@ -2002,6 +2012,7 @@ namespace BoosterLandingComputer
             // leaving the last good figure in place would have the readout quietly reporting a
             // measurement that is no longer being made.
             rollErrorDegrees = -1.0;
+            rollSignedDegrees = 0.0;
 
             if (!rollAlignmentEngaged || vessel == null || vessel.ReferenceTransform == null) return false;
 
@@ -2051,11 +2062,13 @@ namespace BoosterLandingComputer
             else if ((rollFlipped ? -alignmentDot : alignmentDot) < RollFlipHysteresisDot)
             {
                 rollFlipped = !rollFlipped;
+                rollFlipCount++;
             }
 
             if (rollFlipped) targetFlat = -targetFlat;
 
             rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
+            rollSignedDegrees = Vector3.SignedAngle(ownFlat, targetFlat, up);
 
             // A bounded lead was tried here -- commanding the prong line only so many degrees
             // ahead of where it actually points -- and it is withdrawn. It converges in

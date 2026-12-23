@@ -33,6 +33,9 @@ namespace BoosterLandingComputer
         // whether alignment was engaged at all, and what error it was working against.
         public bool RollAligning;
         public double RollErrorDegrees;
+        public double RollSignedDegrees;
+        public bool RollFlipped;
+        public int RollFlipCount;
         public string Situation;
     }
 
@@ -61,7 +64,8 @@ namespace BoosterLandingComputer
                               "horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance," +
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
                               "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
-                              "rollErrorDegrees,situation");
+                              "rollErrorDegrees,rollSignedDegrees,rollFlipped," +
+                              "rollFlipCount,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -80,7 +84,9 @@ namespace BoosterLandingComputer
                 s.DynamicPressureKpa.ToString("F3"), s.MassTonnes.ToString("F3"),
                 s.GravityAccel.ToString("F3"), s.MaxThrustAccel.ToString("F3"),
                 Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds),
-                s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"), s.Situation));
+                s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"),
+                s.RollSignedDegrees.ToString("F2"), s.RollFlipped ? "1" : "0",
+                s.RollFlipCount.ToString(), s.Situation));
             writer.Flush();
         }
 
