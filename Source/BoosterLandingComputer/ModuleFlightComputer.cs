@@ -551,11 +551,31 @@ namespace BoosterLandingComputer
                 return;
             }
 
+            // The flight aims at the leg it is currently flying, not at where it eventually
+            // wants to be.
+            //
+            // This is what decides which side of a tower a booster arrives from, and it is
+            // settled far earlier than it looks. Boostback chooses where the ballistic arc
+            // comes down; everything after that is a correction to a trajectory already
+            // committed. Aiming that arc at the destination meant the vehicle fell toward the
+            // tower from whatever bearing its separation point happened to give, and gates --
+            // which only took effect below three kilometres -- were left trying to argue with
+            // a descent that had already chosen its side.
+            //
+            // Aimed at the first gate instead, the arc comes down where the gate is. A gate
+            // placed out on the open side is therefore approached from the open side, and the
+            // final leg runs gate-to-tower in the direction the arms face. The vehicle may
+            // overfly the tower on its way to the gate, which is harmless kilometres up.
+            EnsureRouteParsed();
+            string wanted = routeIndex >= 0 && routeIndex < route.Count
+                ? route[routeIndex]
+                : targetPointName;
+
             LandingPointCatalog.ForVessel(owner, markerScratch);
 
             for (int i = 0; i < markerScratch.Count; i++)
             {
-                if (markerScratch[i].PointName != targetPointName) continue;
+                if (markerScratch[i].PointName != wanted) continue;
 
                 LandingPoint point = markerScratch[i];
                 targetLatitude = point.Latitude;
@@ -566,7 +586,7 @@ namespace BoosterLandingComputer
                 return;
             }
 
-            WarnTrackedTargetLost($"{targetPointName} is no longer reported by {owner.vesselName}");
+            WarnTrackedTargetLost($"{wanted} is no longer reported by {owner.vesselName}");
         }
 
         private void WarnTrackedTargetLost(string reason)
