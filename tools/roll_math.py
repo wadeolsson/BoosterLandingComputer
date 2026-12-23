@@ -80,20 +80,27 @@ def run_case(seed):
     line_err = math.degrees(math.acos(max(-1,min(1, dot(mapped, target_flat)))))
     return up_err, line_err, roll_error
 
-worst_up = worst_line = 0.0
-rolls = []
-for seed in range(2000):
-    u, l, r = run_case(seed)
-    worst_up = max(worst_up, u); worst_line = max(worst_line, l); rolls.append(r)
+# Wrapped so the vector helpers above can be imported (roll_slew.py reuses them)
+# without the sweep running as an import side effect.
+def main():
+    worst_up = worst_line = 0.0
+    rolls = []
+    for seed in range(2000):
+        u, l, r = run_case(seed)
+        worst_up = max(worst_up, u); worst_line = max(worst_line, l); rolls.append(r)
 
-print("2000 random attitudes / prong placements / target bearings")
-print("  worst thrust-axis error : %.9f deg   (want ~0: Q*localUp == desiredUp)" % worst_up)
-print("  worst prong-line error  : %.9f deg   (want ~0: Q maps prongs onto target line)" % worst_line)
-print("  roll commanded: max %.1f deg, mean %.1f deg" % (max(rolls), sum(rolls)/len(rolls)))
-print()
-print("  nearer-of-two rule holds:" , "PASS" if max(rolls) <= 90.0 + 1e-9 else "FAIL -- exceeded 90 deg")
-# 1e-3 deg is the threshold that means anything here: it is four orders of magnitude
-# below the tightest alignment any catch geometry could care about, and comfortably
-# above the float noise of a dozen chained trig operations.
-TOL = 1e-3
-print("  construction correct:    ", "PASS" if worst_up < TOL and worst_line < TOL else "FAIL")
+    print("2000 random attitudes / prong placements / target bearings")
+    print("  worst thrust-axis error : %.9f deg   (want ~0: Q*localUp == desiredUp)" % worst_up)
+    print("  worst prong-line error  : %.9f deg   (want ~0: Q maps prongs onto target line)" % worst_line)
+    print("  roll commanded: max %.1f deg, mean %.1f deg" % (max(rolls), sum(rolls)/len(rolls)))
+    print()
+    print("  nearer-of-two rule holds:" , "PASS" if max(rolls) <= 90.0 + 1e-9 else "FAIL -- exceeded 90 deg")
+    # 1e-3 deg is the threshold that means anything here: it is four orders of magnitude
+    # below the tightest alignment any catch geometry could care about, and comfortably
+    # above the float noise of a dozen chained trig operations.
+    TOL = 1e-3
+    print("  construction correct:    ", "PASS" if worst_up < TOL and worst_line < TOL else "FAIL")
+
+
+if __name__ == "__main__":
+    main()

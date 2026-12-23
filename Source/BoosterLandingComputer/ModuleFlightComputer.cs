@@ -249,6 +249,14 @@ namespace BoosterLandingComputer
         // and is wide enough that attitude noise cannot cross it.
         private const float RollFlipHysteresisDot = -0.2588f;
 
+        // The most roll error the vehicle is ever shown at once. Beyond this the command is
+        // stepped toward the solution instead of jumping to it, which turns a 90-degree demand
+        // into a steady roll rather than a lurch. SAS answers a large attitude error with
+        // everything it has on all three axes at once, and on a hovering booster that arrives
+        // as the gimbal swinging the thrust vector -- so a big roll command does not stay a
+        // roll command, it becomes a position excursion.
+        private const float RollCommandMaxErrorDegrees = 15.0f;
+
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
         // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
@@ -544,6 +552,16 @@ namespace BoosterLandingComputer
 
         private Phase NextDescentPhase()
         {
+            // Start clocking the vehicle here, at the top of the terminal phases, rather than
+            // on the way into the landing burn. Rolling is nearly free while there is still
+            // height and time: it needs no propellant and nothing else is competing for the
+            // attitude. Down at the catch point the opposite is true -- every degree of roll is
+            // being asked for at the same moment as position holding to the metre, from a
+            // vehicle whose roll authority is reaction wheels and whose pitch authority is a
+            // gimbal that moves it sideways. Engaging late turned a whole descent's worth of
+            // slack into three seconds of it.
+            EngageRollAlignment();
+
             return HasPendingWaypoints ? Phase.Approach : Phase.LandingBurn;
         }
 
@@ -2049,6 +2067,21 @@ namespace BoosterLandingComputer
             if (rollFlipped) targetFlat = -targetFlat;
 
             rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
+
+            // Lead the vehicle rather than yank it. The command is placed a bounded distance
+            // ahead of where the prongs actually point, so the error SAS sees stays small and
+            // the roll comes out as a rate. As the real error shrinks the cap stops binding and
+            // the command converges on the true alignment, so this costs no final accuracy.
+            //
+            // This also absorbs measurement noise, which matters most when the interface points
+            // are close together: the line through two points a metre apart swings several
+            // degrees for a centimetre of wobble in either one, and that noise would otherwise
+            // go straight into the commanded attitude. Wider spacing is still worth having.
+            if (rollErrorDegrees > RollCommandMaxErrorDegrees)
+            {
+                targetFlat = Vector3.RotateTowards(ownFlat, targetFlat,
+                    RollCommandMaxErrorDegrees * Mathf.Deg2Rad, 0f).normalized;
+            }
 
             // Where the vehicle's own interface line lies in its own frame. This is fixed by
             // where the prongs are bolted on, so it is the bridge between "which way the hull

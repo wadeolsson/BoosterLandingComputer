@@ -169,6 +169,15 @@ Also check **Fires Group** against the group the KAL-1000 motion is actually
 bound to. A trigger pulling an unused action group looks identical to one that
 works.
 
+### Interface point spacing
+
+Put the pair as far apart as the vehicle allows. Two points define the line the
+computer clocks to, and the angle of that line is only as steady as the points
+are far apart: a centimetre of wobble in one point swings the line about half a
+degree at three metres' spacing and nearly three degrees at half a metre. The
+command is rate-limited and absorbs most of that, but the measurement is still
+the measurement, and wide prongs cost nothing.
+
 ### Getting the prongs over the arms
 
 A catch point says *where*. It cannot say which way round the vehicle should be,
