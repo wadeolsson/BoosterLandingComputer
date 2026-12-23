@@ -110,7 +110,8 @@ on it.
 | **Divert Point Marker** | Where to go if the approach is waved off. *(Placeable; not yet flown to.)* |
 | **Interface Point Marker** | Mating geometry. Fitted to *both* halves in matching numbers; sets orientation only. |
 | **Approach Trigger** | Fires an action group when a condition about an inbound vehicle goes true. |
-| **Booster Catch Grapple** | Holds the booster once the arms are around it. |
+| **Booster Catch Grapple** | Holds the booster once the arms are around it. Reaches furthest; sticks out. |
+| **Catch Pads / Strips** | The same job, flat. Five sizes that sit flush on an arm face or a deck. |
 
 Markers are invisible and non-colliding in flight unless you switch visibility
 on, which is worth doing while you are working out why a catch missed. Two
@@ -126,8 +127,10 @@ the arm**. A catch point on the arms is a catch point that tracks the arms.
    of your tower. Gates are flown in ascending point-number order, then the
    destination. Give gates and holds a **Height Above Part** so they sit in
    open air instead of needing a mast.
-2. Put **Catch Grapples** on the arm faces and bind their *Toggle Arming*
-   action to an action group.
+2. Put **Catch Pads** on the arm faces -- flat, flush, and always live, so there
+   is nothing to arm and nothing to time. Use the **Catch Grapple** instead where
+   you need its extra reach and do not mind the arm sticking out; that one does
+   need its *Toggle Arming* action bound to an action group.
 3. Author the arm motion in a **KAL-1000**, bound to another action group.
 4. Fit **Approach Triggers**, one per rule, and point each at the group it
    should pull. *Time to contact* is usually the one you want.
@@ -194,6 +197,13 @@ full-throttle-equivalent burn, so budget for it or place the first gate low.
 And there is a floor near **TWR 1.8** for that handoff, below which no control
 law stops the vehicle in time; the computer warns when it sees this rather
 than discovering it at the bottom.
+
+Pads capture at any angle. The capture direction is a node transform's +Z, and
+on a flat pad the only transform available is the model root, whose +Z lies
+along the face rather than out of it -- so the angular gate is switched off
+rather than left to mean something it does not. That suits a catch anyway:
+arms close from the side, and capture welds the craft at the pose they are
+already in, so an unconstrained angle costs nothing.
 
 The grapple's stock capture envelope -- 10 cm, 1 m/s, 43 degrees -- is why
 holds exist. Nothing flies through a 10 cm window; the arms have to come to a
