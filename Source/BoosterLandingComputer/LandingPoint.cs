@@ -104,6 +104,28 @@ namespace BoosterLandingComputer
         // Every marker on one vessel. Returns live points when the vessel is loaded and
         // persisted snapshots when it is not, so a caller gets the best available answer
         // without having to know which case it is in.
+        // Whether this vessel offers anywhere a vehicle could be sent. Keepout volumes and
+        // divert points do not count: they are markers, but they mean the opposite of "come
+        // here", and a caller asking this is asking whether there is a destination.
+        public static bool HasDestinations(Vessel target)
+        {
+            if (target == null) return false;
+
+            var points = new List<LandingPoint>();
+            ForVessel(target, points);
+
+            for (int i = 0; i < points.Count; i++)
+            {
+                MarkerRole role = points[i].Role;
+                if (role == MarkerRole.Catch || role == MarkerRole.Hold || role == MarkerRole.Gate)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public static List<LandingPoint> ForVessel(Vessel target)
         {
             var points = new List<LandingPoint>();

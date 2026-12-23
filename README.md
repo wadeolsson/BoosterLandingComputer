@@ -148,6 +148,27 @@ the arm**. A catch point on the arms is a catch point that tracks the arms.
    Hold**. The booster then waits as long as it takes and descends when the
    tower says so, instead of both sides guessing.
 
+### If the trigger never fires
+
+A tower only recognises a vehicle that is tracking one of **its own markers**.
+Use **BLC Target: Next Marker** with the tower selected. *Selected Vessel*,
+*KSC Pad*, *Nav Waypoint* and *Here* all set a fixed coordinate, and a fixed
+coordinate belongs to nobody -- the booster flies it perfectly and the tower
+never sees anything coming.
+
+The trigger readout says which case it is:
+
+| Readout | Meaning |
+|---|---|
+| `No traffic` | nothing with a running computer is out there |
+| `Not targeting this vessel` | a vehicle is inbound, but to a coordinate or another tower's marker |
+| `Not yet holding -- armed` | linked up, waiting for the booster to park |
+| `Holding -- firing` | fired |
+
+Also check **Fires Group** against the group the KAL-1000 motion is actually
+bound to. A trigger pulling an unused action group looks identical to one that
+works.
+
 ### Getting the prongs over the arms
 
 A catch point says *where*. It cannot say which way round the vehicle should be,

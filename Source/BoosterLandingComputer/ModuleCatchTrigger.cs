@@ -155,7 +155,13 @@ namespace BoosterLandingComputer
             ModuleFlightComputer inbound = CatchNet.FindInboundTo(vessel);
             if (inbound == null)
             {
-                triggerReadout = hasFired ? "Fired" : "No traffic";
+                // Say which silence this is. "No traffic" covered both an empty sky and a
+                // booster inbound to somewhere else, and the second one is a setup mistake
+                // sitting in plain sight -- the vehicle is targeting a fixed coordinate, or
+                // another vessel's marker, so nothing on this tower will ever fire.
+                triggerReadout = hasFired ? "Fired"
+                    : CatchNet.TrafficElsewhere(vessel) ? "Not targeting this vessel"
+                    : "No traffic";
                 conditionWasTrue = false;
                 return;
             }

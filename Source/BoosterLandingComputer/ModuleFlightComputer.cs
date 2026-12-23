@@ -368,6 +368,19 @@ namespace BoosterLandingComputer
                 return;
             }
 
+            // A vessel carrying markers is asking to be approached at one of them, so this
+            // hands straight over rather than aiming at the hull. The centre of mass of a catch
+            // tower is a point inside the tower: it is the one place on the whole structure a
+            // booster must not fly to, and it was reachable here by pressing the button whose
+            // name most sounds like "land on that". Worse, aiming at it silently dropped marker
+            // tracking, so the tower stopped recognising the booster as inbound and no trigger
+            // on it could fire -- a wrong target that also disabled the arms.
+            if (LandingPointCatalog.HasDestinations(target))
+            {
+                SetTargetMarker();
+                return;
+            }
+
             // Take the target's own altitude rather than the terrain's: a droneship floats at
             // sea level over a seafloor that may be kilometres down, and a landed vessel's
             // deck is above the ground it sits on.

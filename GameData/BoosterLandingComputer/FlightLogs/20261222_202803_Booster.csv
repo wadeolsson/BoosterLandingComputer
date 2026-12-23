@@ -1,0 +1,5 @@
+ut,missionTime,phase,latitude,longitude,altitude,heightFromTerrain,verticalSpeed,horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance,angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel,remainingBurnSeconds,requiredBurnSeconds,situation
+2746.160,0.020,Coast,-0.049678,-74.722484,80.1,11.0,-20.33,4.47,20.81,0.11,20.2,20.2,0.037,0.218,8.920,9.755,60.541,14.43,0.41,FLYING
+2746.380,0.240,Capture,-0.049727,-74.722397,75.6,6.5,-19.81,5.99,20.70,0.72,22.9,22.9,1.418,0.251,8.910,9.755,60.608,14.38,0.41,FLYING
+2746.600,0.460,Capture,-0.049911,-74.722220,73.5,4.5,-1.15,10.68,10.74,0.37,25.0,25.0,4.632,0.068,7.893,9.754,45.608,21.44,0.30,FLYING
+2746.820,0.680,Capture,-0.050132,-74.722032,71.9,2.8,-2.31,13.81,14.00,0.44,27.5,27.5,3.797,0.084,7.884,9.754,45.663,21.37,0.39,FLYING

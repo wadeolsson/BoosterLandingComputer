@@ -49,5 +49,30 @@ namespace BoosterLandingComputer
 
             return null;
         }
+
+        // Whether some vehicle is flying an approach but not to this vessel.
+        //
+        // Only exists to tell two silences apart. A tower with nothing to say cannot
+        // distinguish "the sky is empty" from "a booster is on its way to a point that is not
+        // one of mine", and those call for opposite responses: wait, versus go and fix the
+        // booster's target. Reporting them the same way turns a setup mistake into a mystery.
+        public static bool TrafficElsewhere(Vessel owner)
+        {
+            if (owner == null) return false;
+            string ownerId = owner.id.ToString();
+
+            for (int i = 0; i < Vehicles.Count; i++)
+            {
+                ModuleFlightComputer computer = Vehicles[i];
+                if (computer == null || computer.vessel == null) continue;
+                if (computer.vessel == owner) continue;
+                if (!computer.computerActive) continue;
+                if (computer.targetVesselId == ownerId) continue;
+
+                return true;
+            }
+
+            return false;
+        }
     }
 }
