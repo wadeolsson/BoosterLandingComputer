@@ -6,7 +6,7 @@ namespace BoosterLandingComputer
 {
     public class ModuleFlightComputer : PartModule
     {
-        private enum Phase { Idle, Boostback, Coast, EntryBurn, Approach, LandingBurn, Touchdown }
+        private enum Phase { Idle, Boostback, Coast, EntryBurn, Approach, LandingBurn, Capture, Touchdown }
 
         // Boostback was committing full throttle the instant it decided to burn, regardless of
         // whether HoldDirection had actually gotten the nose pointed there yet -- real impulse
@@ -85,6 +85,7 @@ namespace BoosterLandingComputer
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
         private bool captured;
+        private bool captureHoldPropellantWarned;
         private bool rollAlignmentEngaged;
         private double rollErrorDegrees = -1.0;
         private readonly List<LandingPoint> ownInterface = new List<LandingPoint>();
@@ -245,6 +246,8 @@ namespace BoosterLandingComputer
 
         // Catch geometry tolerances, used only to warn. Generous on purpose: the point is to
         // catch a build that cannot work at all, not to grade one that merely needs trimming.
+        private const double ElevatedTargetThreshold = 2.0;
+        private const double CaptureHoldPropellantWarningSeconds = 12.0;
         private const double CatchPointInterfaceOffsetWarning = 3.0;
         private const double InterfaceSpacingAbsoluteTolerance = 0.25;
         private const double InterfaceSpacingRelativeTolerance = 0.10;
@@ -270,6 +273,7 @@ namespace BoosterLandingComputer
             approachFeasibilityWarned = false;
             captured = false;
             rollAlignmentEngaged = false;
+            captureHoldPropellantWarned = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -807,6 +811,9 @@ namespace BoosterLandingComputer
                     case Phase.LandingBurn:
                         RunLandingBurn(ctrl, enteringPhase);
                         break;
+                    case Phase.Capture:
+                        RunCapture(ctrl, enteringPhase);
+                        break;
                     case Phase.Touchdown:
                         RunTouchdown(ctrl);
                         break;
@@ -1048,9 +1055,11 @@ namespace BoosterLandingComputer
 
         private void RunLandingBurn(FlightCtrlState ctrl, bool enteringPhase)
         {
-            if (enteringPhase) vessel.ActionGroups.SetGroup(KSPActionGroup.Gear, true);
+            // Landing legs are for landing. Putting them out on the way into a set of closing
+            // arms is at best untidy and at worst what fouls the catch.
+            if (enteringPhase && !TargetIsElevated()) vessel.ActionGroups.SetGroup(KSPActionGroup.Gear, true);
 
-            double height = GroundRelativeHeight();
+            double height = BrakingHeight();
             double maxThrustAccel = EstimateMaxThrustAccel();
             Vector3d gravity = vessel.graviticAcceleration;
             Vector3d radial = LocalRadial();
@@ -1145,9 +1154,42 @@ namespace BoosterLandingComputer
             }
 
             double descentSpeed = -vessel.verticalSpeed;
-            if (vessel.LandedOrSplashed || (height <= TouchdownHeight && descentSpeed <= TouchdownVerticalSpeed))
+            if (vessel.LandedOrSplashed)
             {
                 phase = Phase.Touchdown;
+            }
+            else if (height <= TouchdownHeight && descentSpeed <= TouchdownVerticalSpeed)
+            {
+                // Arriving at a catch point is not touching down. Touchdown cuts the throttle,
+                // which at the arms means dropping out of them -- so an elevated target hands
+                // over to a station-keeping hold that waits to be caught instead.
+                phase = TargetIsElevated() ? Phase.Capture : Phase.Touchdown;
+            }
+        }
+
+        // Waiting in the arms. Holds position at the catch point and does nothing else: the
+        // flight ends when the grapple welds the vehicle to whatever caught it, which arrives
+        // as a coupling event and stops the computer from there.
+        private void RunCapture(FlightCtrlState ctrl, bool enteringPhase)
+        {
+            if (enteringPhase)
+            {
+                ScreenMessages.PostScreenMessage(
+                    "BLC: holding at the catch point. Waiting for capture.",
+                    8f, ScreenMessageStyle.UPPER_CENTER);
+            }
+
+            HoldStationAt(TargetWorldPosition(), targetAltitude, ctrl, enteringPhase);
+
+            // Hovering is not free, and unlike every other phase this one has no natural end.
+            // Saying so once gives the player somewhere to go before the tanks decide for them.
+            if (!captureHoldPropellantWarned
+                && remainingBurnSeconds < CaptureHoldPropellantWarningSeconds)
+            {
+                captureHoldPropellantWarned = true;
+                ScreenMessages.PostScreenMessage(
+                    $"BLC: {remainingBurnSeconds:F0}s of burn left while holding for capture.",
+                    10f, ScreenMessageStyle.UPPER_CENTER);
             }
         }
 
@@ -1171,6 +1213,21 @@ namespace BoosterLandingComputer
             }
 
             Vector3d waypointPosition = activeWaypoint.WorldPosition(vessel.mainBody);
+            double distance = HoldStationAt(waypointPosition, activeWaypoint.Altitude, ctrl, enteringPhase);
+
+            WarnIfApproachUnarrestable(activeWaypoint.Altitude - vessel.altitude,
+                EstimateMaxThrustAccel(), vessel.graviticAcceleration.magnitude);
+            AdvanceRouteIfArrived(distance);
+        }
+
+        // Flies to a point and stays there. Shared by the approach, which uses it to thread
+        // gates and sit at holds, and by the capture hold, which uses it to wait in the arms.
+        // One control law rather than two, because two copies of a hover controller drift
+        // apart the moment either is tuned.
+        private double HoldStationAt(Vector3d pointPosition, double pointAltitude,
+            FlightCtrlState ctrl, bool enteringPhase)
+        {
+            Vector3d waypointPosition = pointPosition;
             Vector3d vesselPosition = vessel.GetWorldPos3D();
             Vector3d radial = LocalRadial();
             Vector3d gravity = vessel.graviticAcceleration;
@@ -1179,7 +1236,7 @@ namespace BoosterLandingComputer
             Vector3d offset = waypointPosition - vesselPosition;
             Vector3d lateralOffset = Vector3d.Exclude(radial, offset);
             Vector3d lateralVelocity = Vector3d.Exclude(radial, vessel.srf_velocity);
-            double altitudeError = activeWaypoint.Altitude - vessel.altitude;
+            double altitudeError = pointAltitude - vessel.altitude;
 
             // --- Vertical: command a rate toward the waypoint's altitude, then an acceleration
             // toward that rate. Clamped, because an unclamped proportional term a kilometre
@@ -1245,8 +1302,7 @@ namespace BoosterLandingComputer
                 ctrl.mainThrottle = 0f;
             }
 
-            WarnIfApproachUnarrestable(altitudeError, maxThrustAccel, gravity.magnitude);
-            AdvanceRouteIfArrived(offset.magnitude);
+            return offset.magnitude;
         }
 
         // A gated approach asks the vehicle to stop in mid-air, which a booster with barely
@@ -1478,6 +1534,32 @@ namespace BoosterLandingComputer
         {
             ctrl.mainThrottle = 0f;
             StopComputer();
+        }
+
+        // How far there is left to stop in.
+        //
+        // This used to be the height above the terrain, which is right for a pad and wrong for
+        // everything this project now exists to do. The suicide-burn solver reaches zero speed
+        // at the bottom of whatever height it is given, so against terrain it will always fly
+        // *through* a catch point several metres up and keep going. Flight 20261222_184741 is
+        // exactly that: 10.9 m/s at 7.7 m with the throttle at 0.54, perfectly on profile to
+        // stop at ground level, straight into arms that were already closed.
+        //
+        // Taking whichever of the two comes first keeps a pad landing identical -- there the
+        // target sits on the terrain and the two agree -- while letting the vehicle stop in
+        // mid-air where it has been asked to.
+        private double BrakingHeight()
+        {
+            double aboveGround = GroundRelativeHeight();
+            double aboveTarget = vessel.altitude - targetAltitude;
+            return Math.Max(0.0, Math.Min(aboveGround, aboveTarget));
+        }
+
+        // Whether the target is a place to stop in the air rather than ground to settle onto.
+        private bool TargetIsElevated()
+        {
+            return targetAltitude - SurfaceAltitudeAt(targetLatitude, targetLongitude)
+                > ElevatedTargetThreshold;
         }
 
         private Vector3d TargetWorldPosition()
