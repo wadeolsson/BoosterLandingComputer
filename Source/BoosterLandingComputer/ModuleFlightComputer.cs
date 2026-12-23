@@ -249,14 +249,6 @@ namespace BoosterLandingComputer
         // and is wide enough that attitude noise cannot cross it.
         private const float RollFlipHysteresisDot = -0.2588f;
 
-        // The most roll error the vehicle is ever shown at once. Beyond this the command is
-        // stepped toward the solution instead of jumping to it, which turns a 90-degree demand
-        // into a steady roll rather than a lurch. SAS answers a large attitude error with
-        // everything it has on all three axes at once, and on a hovering booster that arrives
-        // as the gimbal swinging the thrust vector -- so a big roll command does not stay a
-        // roll command, it becomes a position excursion.
-        private const float RollCommandMaxErrorDegrees = 15.0f;
-
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
         // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
@@ -552,16 +544,11 @@ namespace BoosterLandingComputer
 
         private Phase NextDescentPhase()
         {
-            // Start clocking the vehicle here, at the top of the terminal phases, rather than
-            // on the way into the landing burn. Rolling is nearly free while there is still
-            // height and time: it needs no propellant and nothing else is competing for the
-            // attitude. Down at the catch point the opposite is true -- every degree of roll is
-            // being asked for at the same moment as position holding to the metre, from a
-            // vehicle whose roll authority is reaction wheels and whose pitch authority is a
-            // gimbal that moves it sideways. Engaging late turned a whole descent's worth of
-            // slack into three seconds of it.
-            EngageRollAlignment();
-
+            // Roll alignment is deliberately NOT engaged here. Doing so was tried and was worse:
+            // it put the clocking demand in at 3000 m and 112 m/s with the throttle pinned, and
+            // the vehicle swung at 3.2 rad/s from the tick the approach began. Where it belongs
+            // is still an open question -- see the roll columns in the telemetry log, which
+            // exist to answer it from a flight rather than from another guess.
             return HasPendingWaypoints ? Phase.Approach : Phase.LandingBurn;
         }
 
@@ -958,6 +945,8 @@ namespace BoosterLandingComputer
                 MaxThrustAccel = EstimateMaxThrustAccel(),
                 RemainingBurnSeconds = remainingBurnSeconds,
                 RequiredBurnSeconds = requiredBurnSeconds,
+                RollAligning = rollAlignmentEngaged,
+                RollErrorDegrees = rollErrorDegrees,
                 // Whether the vehicle is still flying is a fact the game already knows, and
                 // recording it ends the guesswork over how a log finished. Without it a flight
                 // that touched down and one whose log simply stopped are the same few numbers,
@@ -2068,20 +2057,12 @@ namespace BoosterLandingComputer
 
             rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
 
-            // Lead the vehicle rather than yank it. The command is placed a bounded distance
-            // ahead of where the prongs actually point, so the error SAS sees stays small and
-            // the roll comes out as a rate. As the real error shrinks the cap stops binding and
-            // the command converges on the true alignment, so this costs no final accuracy.
-            //
-            // This also absorbs measurement noise, which matters most when the interface points
-            // are close together: the line through two points a metre apart swings several
-            // degrees for a centimetre of wobble in either one, and that noise would otherwise
-            // go straight into the commanded attitude. Wider spacing is still worth having.
-            if (rollErrorDegrees > RollCommandMaxErrorDegrees)
-            {
-                targetFlat = Vector3.RotateTowards(ownFlat, targetFlat,
-                    RollCommandMaxErrorDegrees * Mathf.Deg2Rad, 0f).normalized;
-            }
+            // A bounded lead was tried here -- commanding the prong line only so many degrees
+            // ahead of where it actually points -- and it is withdrawn. It converges in
+            // simulation, but it turns an absolute command into a rate one: until the error
+            // falls inside the cap the demand regenerates at the cap every tick, so the roll
+            // PID sits saturated for the whole turn, winding up against a target that moves
+            // with the vehicle. The flight it shipped in was the worst so far.
 
             // Where the vehicle's own interface line lies in its own frame. This is fixed by
             // where the prongs are bolted on, so it is the bridge between "which way the hull
@@ -2149,23 +2130,42 @@ namespace BoosterLandingComputer
             var autopilot = vessel.Autopilot;
             if (!autopilot.Enabled) autopilot.Enable(VesselAutopilot.AutopilotMode.StabilityAssist);
 
-            // Despite the name, SAS.lockedMode = true makes ControlUpdate() chase
-            // lockedRotation -- a quaternion snapshotted ONCE, the instant FlyByWire first
-            // connects -- and ignores targetOrientation entirely from then on. Our direction
-            // changes every tick via SetTargetOrientation, so lockedMode must stay false; that's
-            // the branch that actually reads targetOrientation every tick.
+            // How ControlUpdate() actually splits the work, from the disassembly:
+            //
+            //     rotationDelta = Inverse(GetRotationDelta()).eulerAngles;   // vs lockedRotation
+            //     if (!lockedMode) {
+            //         PitchYawAngle(ReferenceTransform, targetOrientation, out p, out y);
+            //         rotationDelta.x = p;  rotationDelta.y = y;             // overwritten
+            //     }
+            //     angularDelta.{x,y,z} = AngularTrim(rotationDelta.{x,y,z});
+            //
+            // Roll comes from lockedRotation in BOTH modes. lockedMode only decides whether
+            // pitch and yaw come from it as well -- as two components of a ZXY Euler
+            // decomposition -- or from PitchYawAngle, which measures them geometrically
+            // against targetOrientation and stays well conditioned at large errors.
+            //
+            // So roll alignment never needed lockedMode, and switching it on was the whole
+            // problem: it took pitch and yaw off the geometric path and onto the Euler one,
+            // where a rotation that is not purely about one axis in that frame has its error
+            // spread across all three components. The hold law tilts to correct position, which
+            // is a pitch and yaw error by construction, so roll and translation were being
+            // decomposed into each other every tick. A roll demand came out as a position
+            // excursion, the hold law answered it with more tilt, and that is the wobble.
+            //
+            // Staying in the geometric branch and writing lockedRotation for its roll gets
+            // clocking for free, on the one axis that was always going to carry it. It is also
+            // well conditioned here for a specific reason: the aligned rotation is built around
+            // the same thrust axis that targetOrientation asks for, so the residual between
+            // them is near enough a pure roll, which is exactly the case the Euler z component
+            // reports cleanly.
             var sas = autopilot.SAS;
+            sas.lockedMode = false;
+            sas.SetTargetOrientation((Vector3)filteredDirection, resetPid);
 
             Quaternion aligned;
             if (TryBuildRollAlignedRotation(filteredDirection, out aligned))
             {
-                sas.lockedMode = true;
                 sas.lockedRotation = aligned;
-            }
-            else
-            {
-                sas.lockedMode = false;
-                sas.SetTargetOrientation((Vector3)filteredDirection, resetPid);
             }
         }
     }

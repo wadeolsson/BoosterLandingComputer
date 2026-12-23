@@ -26,6 +26,13 @@ namespace BoosterLandingComputer
         public double MaxThrustAccel;
         public double RemainingBurnSeconds;
         public double RequiredBurnSeconds;
+
+        // Roll diagnostics. Three flights have now been spent guessing at why clocking
+        // destabilises the vehicle, and two mechanisms that looked certain were refuted by
+        // simulation afterwards. These are here so the fourth flight answers it instead:
+        // whether alignment was engaged at all, and what error it was working against.
+        public bool RollAligning;
+        public double RollErrorDegrees;
         public string Situation;
     }
 
@@ -53,7 +60,8 @@ namespace BoosterLandingComputer
             writer.WriteLine("ut,missionTime,phase,latitude,longitude,altitude,heightFromTerrain,verticalSpeed," +
                               "horizontalSpeed,surfaceSpeed,throttle,currentMissDistance,predictedMissDistance," +
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
-                              "remainingBurnSeconds,requiredBurnSeconds,situation");
+                              "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
+                              "rollErrorDegrees,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -71,7 +79,8 @@ namespace BoosterLandingComputer
                 s.PredictedMissDistance.ToString("F1"), s.AngularVelocity.ToString("F3"),
                 s.DynamicPressureKpa.ToString("F3"), s.MassTonnes.ToString("F3"),
                 s.GravityAccel.ToString("F3"), s.MaxThrustAccel.ToString("F3"),
-                Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds), s.Situation));
+                Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds),
+                s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"), s.Situation));
             writer.Flush();
         }
 
