@@ -95,6 +95,9 @@ namespace BoosterLandingComputer
         // steadily through alignment from one oscillating about it, and cannot show the latch
         // reversing at all -- both look like the same bounded number. These two can.
         private double rollSignedDegrees = 0.0;
+        private double rollLastSignedDegrees = 0.0;
+        private double rollMeasuredAt = -1.0;
+        private double rollCommandDegrees = 0.0;
         private int rollFlipCount;
 
         private bool captureHoldSettled;
@@ -253,7 +256,12 @@ namespace BoosterLandingComputer
         // instead: 105 degrees, i.e. 15 degrees past the point where they are equally good.
         // Any margin at all stops the chatter; this one costs at most 15 degrees of extra turn
         // and is wide enough that attitude noise cannot cross it.
-        private const float RollFlipHysteresisDot = -0.2588f;
+        // How far ahead of the prongs the command may sit, and how much of the closing rate
+        // is subtracted from it. The cap keeps SAS in the part of its range where it is linear;
+        // the damping is what makes a capped command converge rather than saturate forever,
+        // which is why the undamped version of this was withdrawn.
+        private const double RollCommandMaxErrorDegrees = 25.0;
+        private const double RollDampingSeconds = 0.9;
 
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
@@ -310,6 +318,9 @@ namespace BoosterLandingComputer
             rollFlipped = false;
             rollFlipDecided = false;
             rollFlipCount = 0;
+            rollMeasuredAt = -1.0;
+            rollLastSignedDegrees = 0.0;
+            rollCommandDegrees = 0.0;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -957,6 +968,7 @@ namespace BoosterLandingComputer
                 RollSignedDegrees = rollSignedDegrees,
                 RollFlipped = rollFlipped,
                 RollFlipCount = rollFlipCount,
+                RollCommandDegrees = rollCommandDegrees,
                 // Whether the vehicle is still flying is a fact the game already knows, and
                 // recording it ends the guesswork over how a log finished. Without it a flight
                 // that touched down and one whose log simply stopped are the same few numbers,
@@ -2053,22 +2065,59 @@ namespace BoosterLandingComputer
             //
             // So the choice is made once and kept. It changes only when the alignment being
             // flown has become clearly the worse of the two, which attitude noise cannot do.
-            float alignmentDot = Vector3.Dot(ownFlat, targetFlat);
+            // Decided once, at engagement, and never revisited.
+            //
+            // The hysteresis this replaces still reversed: a vehicle that overshoots past the
+            // threshold flips, and flipping is a 180-degree step in the commanded attitude, so
+            // the overshoot that caused it gets answered with the largest disturbance the
+            // controller can be given. The last flight did that ten times in sixty seconds
+            // while repeatedly passing within a degree of correct alignment.
+            //
+            // Re-deciding was never worth anything anyway. The choice exists only to avoid
+            // turning 179 degrees when one would do, and that question is settled the moment
+            // alignment engages. Nothing the vehicle does afterwards is new information about
+            // which way round its own prongs are -- it is the same two solutions it started
+            // with, and picking between them mid-hold cannot be anything but a disturbance.
             if (!rollFlipDecided)
             {
-                rollFlipped = alignmentDot < 0f;
+                rollFlipped = Vector3.Dot(ownFlat, targetFlat) < 0f;
                 rollFlipDecided = true;
-            }
-            else if ((rollFlipped ? -alignmentDot : alignmentDot) < RollFlipHysteresisDot)
-            {
-                rollFlipped = !rollFlipped;
-                rollFlipCount++;
             }
 
             if (rollFlipped) targetFlat = -targetFlat;
 
             rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
             rollSignedDegrees = Vector3.SignedAngle(ownFlat, targetFlat, up);
+
+            // Brake into alignment instead of arriving at speed.
+            //
+            // The vehicle reaches alignment unaided -- the last flight passed within a degree
+            // of it several times -- and leaves again immediately, because nothing in the loop
+            // knows how fast it is closing. Roll is a booster's lowest-inertia axis and it had
+            // three reaction wheels at full authority, so the problem was never getting there.
+            //
+            // The damping term is the rate of change of the error, differenced from this same
+            // measurement rather than read from the vehicle's angular velocity. That is on
+            // purpose: angularVelocity would need its axis and sign convention assumed, and two
+            // assumptions of exactly that kind have already cost a flight each this session.
+            // A difference of rollSignedDegrees is in the command's own convention by
+            // construction, so there is no handedness left to get wrong.
+            double now = Planetarium.GetUniversalTime();
+            double dt = now - rollMeasuredAt;
+            double errorRate = (dt > 1e-4 && dt < 1.0 && rollMeasuredAt > 0.0)
+                ? (rollSignedDegrees - rollLastSignedDegrees) / dt
+                : 0.0;
+            rollMeasuredAt = now;
+            rollLastSignedDegrees = rollSignedDegrees;
+
+            // Lead the command by the damped error. Closing fast makes this smaller than the
+            // error, and closing fast enough makes it change sign -- which is the command to
+            // start braking, and the thing the undamped version could never express.
+            double damped = rollSignedDegrees + RollDampingSeconds * errorRate;
+            double commanded = Clamp(damped, -RollCommandMaxErrorDegrees, RollCommandMaxErrorDegrees);
+            rollCommandDegrees = commanded;
+
+            targetFlat = Quaternion.AngleAxis((float)commanded, up) * ownFlat;
 
             // A bounded lead was tried here -- commanding the prong line only so many degrees
             // ahead of where it actually points -- and it is withdrawn. It converges in

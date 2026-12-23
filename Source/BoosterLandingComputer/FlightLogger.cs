@@ -36,6 +36,7 @@ namespace BoosterLandingComputer
         public double RollSignedDegrees;
         public bool RollFlipped;
         public int RollFlipCount;
+        public double RollCommandDegrees;
         public string Situation;
     }
 
@@ -65,7 +66,7 @@ namespace BoosterLandingComputer
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
                               "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
                               "rollErrorDegrees,rollSignedDegrees,rollFlipped," +
-                              "rollFlipCount,situation");
+                              "rollFlipCount,rollCommandDegrees,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -86,7 +87,7 @@ namespace BoosterLandingComputer
                 Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds),
                 s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"),
                 s.RollSignedDegrees.ToString("F2"), s.RollFlipped ? "1" : "0",
-                s.RollFlipCount.ToString(), s.Situation));
+                s.RollFlipCount.ToString(), s.RollCommandDegrees.ToString("F2"), s.Situation));
             writer.Flush();
         }
 
