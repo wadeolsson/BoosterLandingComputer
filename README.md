@@ -133,7 +133,16 @@ the arm**. A catch point on the arms is a catch point that tracks the arms.
    need its *Toggle Arming* action bound to an action group.
 3. Author the arm motion in a **KAL-1000**, bound to another action group.
 4. Fit **Approach Triggers**, one per rule, and point each at the group it
-   should pull. *Time to contact* is usually the one you want.
+   should pull. For closing arms, leave the condition on **Vehicle is holding at
+   point** -- the default, and the only one with nothing to tune. The booster
+   brakes to the catch point, parks there, and the arms close on something that
+   has stopped moving. Every other condition asks the arms to predict where the
+   booster will be once they finish swinging, and that prediction has to be made
+   against a descent whose last seconds vary with mass, throttle and how late the
+   braking law catches up. Guess short and the booster flies into closed arms;
+   guess long and it sinks past open ones. Use the timed conditions for work that
+   should start *before* arrival -- swinging arms out to meet the booster, lights,
+   water deluge -- and leave the catch itself to *Holding*.
 5. For a handshake rather than a schedule, set the hold point to **Wait For
    Release** and set the trigger that finishes the arm travel to **Also Clears
    Hold**. The booster then waits as long as it takes and descends when the

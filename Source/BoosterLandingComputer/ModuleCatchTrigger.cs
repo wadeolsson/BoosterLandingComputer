@@ -35,14 +35,26 @@ namespace BoosterLandingComputer
             // Fires as soon as anything is inbound at all, ignoring the threshold. For work
             // that should start early and takes a while -- swinging arms out to meet a
             // booster that is still minutes away.
-            Inbound
+            Inbound,
+
+            // Fires once the vehicle has stopped at its catch point and is holding there.
+            // Ignores the threshold, because there is nothing left to tune: the booster is
+            // parked, and an arm closing on a parked booster cannot be early or late.
+            //
+            // This is the one to use for closing arms. Every other condition here asks the
+            // arms to predict where the booster will be by the time they finish swinging,
+            // which is a guess against a descent whose last seconds vary with mass, throttle
+            // and the exact moment the braking law catches up. Guess short and the booster
+            // flies into closed arms; guess long and it sinks past open ones.
+            Holding
         }
 
         [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Fire When Below")]
-        [UI_ChooseOption(options = new[] { "TimeToContact", "Range", "Height", "Speed", "Inbound" },
-            display = new[] { "Time to contact (s)", "Range (m)", "Height above point (m)",
-                "Ground speed (m/s)", "Anything inbound" })]
-        public string condition = "TimeToContact";
+        [UI_ChooseOption(options = new[] { "Holding", "TimeToContact", "Range", "Height", "Speed",
+            "Inbound" },
+            display = new[] { "Vehicle is holding at point", "Time to contact (s)", "Range (m)",
+                "Height above point (m)", "Ground speed (m/s)", "Anything inbound" })]
+        public string condition = "Holding";
 
         [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Threshold")]
         [UI_FloatEdit(minValue = 0f, maxValue = 5000f, incrementLarge = 100f,
@@ -87,7 +99,7 @@ namespace BoosterLandingComputer
                 }
                 catch (ArgumentException)
                 {
-                    return TriggerCondition.TimeToContact;
+                    return TriggerCondition.Holding;
                 }
             }
         }
@@ -114,7 +126,8 @@ namespace BoosterLandingComputer
         // hidden rather than left on screen doing nothing.
         private void ApplyThresholdVisibility()
         {
-            bool usesThreshold = Condition != TriggerCondition.Inbound;
+            bool usesThreshold = Condition != TriggerCondition.Inbound
+                && Condition != TriggerCondition.Holding;
             Fields["threshold"].guiActiveEditor = usesThreshold;
         }
 
@@ -169,6 +182,7 @@ namespace BoosterLandingComputer
             measured = 0.0;
 
             if (Condition == TriggerCondition.Inbound) return true;
+            if (Condition == TriggerCondition.Holding) return inbound.IsWaitingToBeCaught;
 
             Vessel vehicle = inbound.vessel;
             Vector3d targetPosition = inbound.ResolvedTargetWorldPosition();
@@ -226,6 +240,12 @@ namespace BoosterLandingComputer
                 return;
             }
 
+            if (Condition == TriggerCondition.Holding)
+            {
+                triggerReadout = (satisfied ? "Holding -- " : "Not yet holding -- ") + state;
+                return;
+            }
+
             string value = double.IsInfinity(measured) ? "--" : measured.ToString("F1");
             triggerReadout = $"{value} / {threshold:F0} -- {state}";
         }
@@ -273,6 +293,7 @@ namespace BoosterLandingComputer
         private string DescribeCondition(double measured)
         {
             if (Condition == TriggerCondition.Inbound) return "traffic inbound";
+            if (Condition == TriggerCondition.Holding) return "vehicle holding at point";
             return $"{Condition} {measured:F1} below {threshold:F0}";
         }
 

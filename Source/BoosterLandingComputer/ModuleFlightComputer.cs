@@ -85,6 +85,7 @@ namespace BoosterLandingComputer
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
         private bool captured;
+        private bool captureHoldSettled;
         private bool captureHoldPropellantWarned;
         private bool rollAlignmentEngaged;
         private double rollErrorDegrees = -1.0;
@@ -228,6 +229,14 @@ namespace BoosterLandingComputer
         // braking law left behind, which at the decelerations a booster has is a metre or two.
         private const double CaptureHandoverHeight = 8.0;
 
+        // What counts as parked. The hold takes over while the vehicle is still coming down,
+        // so being in the capture phase is not the same as being somewhere an arm should close
+        // on: these are the tolerances at which the vehicle has stopped arriving and is just
+        // sitting there. Deliberately not a player setting -- a threshold that has to be
+        // guessed is the thing this whole condition exists to replace.
+        private const double CaptureSettledDistance = 2.5;
+        private const double CaptureSettledSpeed = 1.5;
+
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
         // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
@@ -279,6 +288,7 @@ namespace BoosterLandingComputer
             captured = false;
             rollAlignmentEngaged = false;
             captureHoldPropellantWarned = false;
+            captureHoldSettled = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -1213,7 +1223,20 @@ namespace BoosterLandingComputer
                     8f, ScreenMessageStyle.UPPER_CENTER);
             }
 
-            HoldStationAt(TargetWorldPosition(), targetAltitude, ctrl, enteringPhase);
+            double distanceToPoint = HoldStationAt(TargetWorldPosition(), targetAltitude, ctrl,
+                enteringPhase);
+
+            // Once settled, stay settled. Arms take a second or two to swing, and a booster
+            // that drifts 3 m during the swing has not stopped being the thing they were sent
+            // to close on -- dropping the flag mid-motion would strand a half-closed arm.
+            if (!captureHoldSettled
+                && distanceToPoint <= CaptureSettledDistance
+                && vessel.srfSpeed <= CaptureSettledSpeed)
+            {
+                captureHoldSettled = true;
+                ScreenMessages.PostScreenMessage(
+                    "BLC: parked at the catch point.", 8f, ScreenMessageStyle.UPPER_CENTER);
+            }
 
             // Hovering is not free, and unlike every other phase this one has no natural end.
             // Saying so once gives the player somewhere to go before the tanks decide for them.
@@ -1513,6 +1536,18 @@ namespace BoosterLandingComputer
                     $"BLC aligning to Interface {targetPointNumber} ({rollErrorDegrees:F0} deg to turn).",
                     6f, ScreenMessageStyle.UPPER_CENTER);
             }
+        }
+
+        // Whether the vehicle is parked at its catch point waiting to be grabbed.
+        //
+        // This is what a tower arm actually wants to know, and the reason it is worth asking
+        // rather than timing: every distance or time threshold a player can set has to be
+        // guessed against a descent whose last seconds vary with mass, throttle and wind, and
+        // guessing it early closes the arms into the booster's path. Waiting for the vehicle
+        // to say it has stopped cannot be early, because there is nothing left to be early for.
+        public bool IsWaitingToBeCaught
+        {
+            get { return phase == Phase.Capture && captureHoldSettled; }
         }
 
         // Lets a hold end early. Exposed as a method as well as a button so ground equipment
