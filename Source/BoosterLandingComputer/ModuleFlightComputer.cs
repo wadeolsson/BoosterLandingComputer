@@ -223,6 +223,11 @@ namespace BoosterLandingComputer
         private const double TouchdownVerticalSpeed = 0.5;
         private const double TouchdownHeight = 5.0;
 
+        // How close to an elevated catch point the vehicle has to get before the hold takes
+        // over. Far enough out that the hold still has room to null whatever descent the
+        // braking law left behind, which at the decelerations a booster has is a metre or two.
+        private const double CaptureHandoverHeight = 8.0;
+
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
         // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
@@ -1178,12 +1183,21 @@ namespace BoosterLandingComputer
             {
                 phase = Phase.Touchdown;
             }
+            else if (TargetIsElevated())
+            {
+                // Arriving at a catch point is not touching down, and it cannot be tested for
+                // the same way. On the ground the vehicle is already stopped when it gets
+                // there, because the ground stopped it. At a catch point nothing does but the
+                // hold -- so requiring touchdown speed before handing over to the hold waits
+                // for the one thing only the hold can bring about, and the vehicle sails
+                // through the arms at a few metres a second with the braking law still flying
+                // it down to a point it has already passed. Hand over on arrival instead and
+                // let the hold kill the rest.
+                if (height <= CaptureHandoverHeight) phase = Phase.Capture;
+            }
             else if (height <= TouchdownHeight && descentSpeed <= TouchdownVerticalSpeed)
             {
-                // Arriving at a catch point is not touching down. Touchdown cuts the throttle,
-                // which at the arms means dropping out of them -- so an elevated target hands
-                // over to a station-keeping hold that waits to be caught instead.
-                phase = TargetIsElevated() ? Phase.Capture : Phase.Touchdown;
+                phase = Phase.Touchdown;
             }
         }
 
