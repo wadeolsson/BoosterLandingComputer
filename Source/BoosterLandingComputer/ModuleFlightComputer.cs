@@ -85,6 +85,12 @@ namespace BoosterLandingComputer
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
         private bool captured;
+        // Which of the two equivalent prong alignments is being flown, and whether that has
+        // been decided yet. Latched rather than recomputed, for the reason set out where it is
+        // used: the obvious test chatters at exactly the error where the two are equally good.
+        private bool rollFlipped;
+        private bool rollFlipDecided;
+
         private bool captureHoldSettled;
         private bool captureHoldPropellantWarned;
         private bool rollAlignmentEngaged;
@@ -237,6 +243,12 @@ namespace BoosterLandingComputer
         private const double CaptureSettledDistance = 2.5;
         private const double CaptureSettledSpeed = 1.5;
 
+        // How much worse the alignment being flown has to get before the other one is taken
+        // instead: 105 degrees, i.e. 15 degrees past the point where they are equally good.
+        // Any margin at all stops the chatter; this one costs at most 15 degrees of extra turn
+        // and is wide enough that attitude noise cannot cross it.
+        private const float RollFlipHysteresisDot = -0.2588f;
+
         // Approach: flying a route of gates and holds, which is a different problem from the
         // descent phases above. Those are all about shedding energy on the way down and never
         // need to *stop*. An approach does -- a hold point means arrive, stay put, and wait --
@@ -289,6 +301,8 @@ namespace BoosterLandingComputer
             rollAlignmentEngaged = false;
             captureHoldPropellantWarned = false;
             captureHoldSettled = false;
+            rollFlipped = false;
+            rollFlipDecided = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -2010,10 +2024,29 @@ namespace BoosterLandingComputer
             ownFlat.Normalize();
 
             // The points of a pair are interchangeable, so a line and its reverse mean the same
-            // thing. Taking whichever already faces the way the vehicle does picks the nearer of
-            // the two valid alignments -- worst-case roll of 90 degrees instead of 180, and no
-            // watching a booster turn 179 degrees when one would have done.
-            if (Vector3.Dot(ownFlat, targetFlat) < 0f) targetFlat = -targetFlat;
+            // thing, and taking whichever already faces the way the vehicle does picks the
+            // nearer of the two -- worst-case roll of 90 degrees instead of 180.
+            //
+            // Picking it afresh each tick is what tore the vehicle apart. That test decides at
+            // exactly 90 degrees of error, where the two alignments are equally good, so a
+            // booster turning through 90 crosses the boundary, the commanded attitude jumps
+            // 180 degrees, SAS reverses into it, overshoots back across, and the thing sits in
+            // a limit cycle being told to roll both ways fifty times a second.
+            //
+            // So the choice is made once and kept. It changes only when the alignment being
+            // flown has become clearly the worse of the two, which attitude noise cannot do.
+            float alignmentDot = Vector3.Dot(ownFlat, targetFlat);
+            if (!rollFlipDecided)
+            {
+                rollFlipped = alignmentDot < 0f;
+                rollFlipDecided = true;
+            }
+            else if ((rollFlipped ? -alignmentDot : alignmentDot) < RollFlipHysteresisDot)
+            {
+                rollFlipped = !rollFlipped;
+            }
+
+            if (rollFlipped) targetFlat = -targetFlat;
 
             rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
 
