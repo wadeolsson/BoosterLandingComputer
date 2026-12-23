@@ -25,7 +25,17 @@ namespace BoosterLandingComputer
         Keepout,
 
         // Where to go when the primary goal is waved off.
-        Divert
+        Divert,
+
+        // Mating geometry, carried by both halves of a catch: on the tower's arms and on the
+        // vehicle's prongs, paired by point number.
+        //
+        // Deliberately separate from Catch, and deliberately not a position reference. A catch
+        // point sits on structure that does not move and owns *where* the vehicle goes; an
+        // interface point rides the arms and owns only *which way it faces*. Keeping position
+        // pinned to the immovable reference is what stops arm motion from dragging a vehicle
+        // around during the most delicate seconds of the flight.
+        Interface
     }
 
     // A marker resolved to a position a guidance law can use.
@@ -43,6 +53,7 @@ namespace BoosterLandingComputer
         public string VesselName;
         public uint PartFlightId;
         public string PointName;
+        public int PointNumber;
         public MarkerRole Role;
 
         public double Latitude;
@@ -153,8 +164,9 @@ namespace BoosterLandingComputer
             point.VesselName = target.vesselName;
             point.PartFlightId = flightId;
             point.Role = ParseRole(snapshot.moduleValues.GetValue("role"));
-            point.PointName = ModuleLandingMarker.ComposePointName(
-                point.Role, ReadFloat(snapshot, "pointNumber", 1f));
+            float number = ReadFloat(snapshot, "pointNumber", 1f);
+            point.PointNumber = Mathf.RoundToInt(number);
+            point.PointName = ModuleLandingMarker.ComposePointName(point.Role, number);
             point.Latitude = ReadDouble(snapshot, "markerLatitude", 0.0);
             point.Longitude = ReadDouble(snapshot, "markerLongitude", 0.0);
             point.Altitude = ReadDouble(snapshot, "markerAltitude", 0.0);
@@ -163,6 +175,65 @@ namespace BoosterLandingComputer
             point.WaitForRelease = ReadBool(snapshot, "waitForRelease");
             point.KeepoutRadius = ReadFloat(snapshot, "keepoutRadius", 0f);
             point.Live = false;
+            return true;
+        }
+
+        // Every point of one role and number on a vessel. Points sharing a number are not
+        // rivals to be disambiguated -- they are one reference described by several points,
+        // which is what lets a pair state an orientation that a single point never could.
+        public static void GroupForVessel(Vessel target, MarkerRole role, int number,
+            List<LandingPoint> into)
+        {
+            into.Clear();
+            if (target == null) return;
+
+            ForVessel(target, GroupScratch);
+            for (int i = 0; i < GroupScratch.Count; i++)
+            {
+                if (GroupScratch[i].Role != role) continue;
+                if (GroupScratch[i].PointNumber != number) continue;
+                into.Add(GroupScratch[i]);
+            }
+        }
+
+        private static readonly List<LandingPoint> GroupScratch = new List<LandingPoint>();
+
+        // The geometry a group states: where it is, which way it lies, and how far apart it is.
+        //
+        // The line is taken between the two points furthest apart, which for the two-point case
+        // everyone will actually build is just the pair, and for more is the most numerically
+        // stable choice available. It is returned unsigned in the sense that callers are
+        // expected to treat it and its negation as equivalent: the points are interchangeable,
+        // so the bearing is inherently modulo 180 degrees, and that is exactly the freedom that
+        // lets a vehicle roll the shorter way round.
+        public static bool TryGroupGeometry(List<LandingPoint> group, CelestialBody body,
+            out Vector3d centroid, out Vector3d line, out double spacing)
+        {
+            centroid = Vector3d.zero;
+            line = Vector3d.zero;
+            spacing = 0.0;
+
+            if (group == null || group.Count == 0 || body == null) return false;
+
+            for (int i = 0; i < group.Count; i++) centroid += group[i].WorldPosition(body);
+            centroid /= group.Count;
+
+            if (group.Count < 2) return true;
+
+            double best = -1.0;
+            for (int i = 0; i < group.Count; i++)
+            {
+                for (int j = i + 1; j < group.Count; j++)
+                {
+                    Vector3d candidate = group[j].WorldPosition(body) - group[i].WorldPosition(body);
+                    double length = candidate.magnitude;
+                    if (length <= best) continue;
+                    best = length;
+                    line = candidate;
+                }
+            }
+
+            spacing = best > 0.0 ? best : 0.0;
             return true;
         }
 

@@ -108,6 +108,7 @@ on it.
 | **Approach Gate Marker** | Pass through here on the way in. |
 | **Keepout Volume Marker** | Stay out of this sphere. *(Placeable and reported; the guidance does not yet route around it.)* |
 | **Divert Point Marker** | Where to go if the approach is waved off. *(Placeable; not yet flown to.)* |
+| **Interface Point Marker** | Mating geometry. Fitted to *both* halves in matching numbers; sets orientation only. |
 | **Approach Trigger** | Fires an action group when a condition about an inbound vehicle goes true. |
 | **Booster Catch Grapple** | Holds the booster once the arms are around it. |
 
@@ -134,6 +135,43 @@ the arm**. A catch point on the arms is a catch point that tracks the arms.
    Release** and set the trigger that finishes the arm travel to **Also Clears
    Hold**. The booster then waits as long as it takes and descends when the
    tower says so, instead of both sides guessing.
+
+### Getting the prongs over the arms
+
+A catch point says *where*. It cannot say which way round the vehicle should be,
+so on its own a booster arrives at an arbitrary clock angle. **Interface points**
+say which way.
+
+Fit them in matching numbers to both halves -- one on each prong of the booster,
+one on each arm of the tower, all numbered the same as the catch point they serve.
+Two points state a bearing, which is the one thing a single point can never do.
+One per prong is enough: the landing guidance already controls the thrust axis, so
+roll is the only unknown left, and a pair pins it. Three or more buys nothing.
+
+They set **orientation only**. Position stays pinned to the catch point, which is
+bolted to structure that does not move, so closing arms can turn a booster but
+never drag it around during the last seconds of an approach. That separation is
+the whole reason the two kinds of point exist.
+
+Alignment engages at the hold point, where the vehicle is stationary and has time,
+or failing that at the start of the landing burn. Because the two points of a pair
+are interchangeable, there are two correct answers and the computer takes the
+nearer one -- worst-case roll is 90 degrees, never 180.
+
+When you arm a target, the computer checks the geometry and says so:
+
+```
+BLC: interface geometry matches (3.20 m).
+BLC: this vehicle's interface points are 3.20 m apart;
+     Tower Interface 1 is 4.10 m. These cannot mate.
+BLC: Catch 1 sits 4.2 m from the centre of Interface 1.
+     The vehicle will be placed outside the arms.
+```
+
+That check cannot run in the editor, where it would be most useful -- the two
+craft are never in the editor together, so neither can measure itself against the
+other. Arming is the first moment both halves exist, and it is still well before
+the approach begins.
 
 ### On the booster
 
@@ -181,3 +219,9 @@ or flies a wave-off; gates belong to a vessel rather than to a particular
 destination, so a tower with two catch points shares one corridor between
 them; and the approach's descent profile brakes correctly but was tuned
 against a simulation, not a flight.
+
+Roll alignment drives stock SAS in locked mode, writing a full attitude
+quaternion each tick. The construction is verified in `tools/roll_math.py` over
+2000 random attitudes, prong placements and target bearings; what is not verified
+is how KSP's SAS gains behave when asked to hold three axes on a tall booster,
+which only flying will tell.

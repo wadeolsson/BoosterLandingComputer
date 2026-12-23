@@ -44,6 +44,11 @@ namespace BoosterLandingComputer
         [KSPField(isPersistant = true)]
         public string targetPointName = "";
 
+        // Which interface group pairs with this catch. Interface points bind by number, so a
+        // tower's "Catch 1" mates with "Interface 1" on both halves.
+        [KSPField(isPersistant = true)]
+        public int targetPointNumber = 1;
+
         // The approach route: the names of the points to fly through, in order, ending with the
         // destination. Stored as one delimited string because KSPField persists scalars, not
         // lists, and resolved by name every tick rather than cached as coordinates -- a gate on
@@ -70,6 +75,9 @@ namespace BoosterLandingComputer
         [KSPField(guiActive = true, guiName = "BLC Route")]
         public string routeReadout = "Direct";
 
+        [KSPField(guiActive = true, guiName = "BLC Roll")]
+        public string rollReadout = "Not aligned";
+
         private Phase phase = Phase.Idle;
         private Phase lastPhase = Phase.Idle;
         private bool trackedTargetLive;
@@ -77,6 +85,11 @@ namespace BoosterLandingComputer
         private Guid parsedTargetVesselId = Guid.Empty;
         private string parsedTargetVesselIdSource = "";
         private bool captured;
+        private bool rollAlignmentEngaged;
+        private double rollErrorDegrees = -1.0;
+        private readonly List<LandingPoint> ownInterface = new List<LandingPoint>();
+        private readonly List<LandingPoint> targetInterface = new List<LandingPoint>();
+        private readonly List<LandingPoint> interfaceScan = new List<LandingPoint>();
         private bool approachFeasibilityWarned;
         private readonly List<string> route = new List<string>();
         private string routeSource = "";
@@ -230,6 +243,12 @@ namespace BoosterLandingComputer
         private const double ApproachMaxTiltDegrees = 25.0;
         private const double ApproachMaxApproachSpeed = 45.0;
 
+        // Catch geometry tolerances, used only to warn. Generous on purpose: the point is to
+        // catch a build that cannot work at all, not to grade one that merely needs trimming.
+        private const double CatchPointInterfaceOffsetWarning = 3.0;
+        private const double InterfaceSpacingAbsoluteTolerance = 0.25;
+        private const double InterfaceSpacingRelativeTolerance = 0.10;
+
         // Propellant margin. The burn the solver is about to commit to is only real if there
         // is propellant to pay for it, so the two numbers are compared directly: seconds of
         // burn left in the tanks against seconds of burn the stop requires. The factor is the
@@ -250,6 +269,7 @@ namespace BoosterLandingComputer
             thrustStarvationWarned = false;
             approachFeasibilityWarned = false;
             captured = false;
+            rollAlignmentEngaged = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -485,6 +505,7 @@ namespace BoosterLandingComputer
         {
             targetVesselId = owner.id.ToString();
             targetPointName = point.PointName;
+            targetPointNumber = point.PointNumber;
             trackedTargetLive = point.Live;
             trackedTargetLostWarned = false;
 
@@ -495,6 +516,7 @@ namespace BoosterLandingComputer
             UpdateTargetReadout();
 
             BuildRoute(point, owner);
+            ReportCatchGeometry(point, owner);
 
             string tracking = point.Live ? "tracking" : "last known position";
             string via = route.Count > 1 ? $" via {route.Count - 1} gate(s)" : "";
@@ -642,6 +664,19 @@ namespace BoosterLandingComputer
             string holding = holdStartedAt >= 0.0 ? " (holding)" : "";
             string current = route[Math.Min(Math.Max(routeIndex, 0), route.Count - 1)];
             routeReadout = $"{leg}/{route.Count} {current}{holding}";
+        }
+
+        private void UpdateRollReadout()
+        {
+            if (!rollAlignmentEngaged)
+            {
+                rollReadout = "Not aligned";
+                return;
+            }
+
+            rollReadout = rollErrorDegrees < 0.0
+                ? "No interface pair"
+                : $"{rollErrorDegrees:F1} deg to Interface {targetPointNumber}";
         }
 
         private void UpdateTargetReadout()
@@ -792,6 +827,7 @@ namespace BoosterLandingComputer
                 lastPhase = phase;
                 phaseReadout = phase.ToString();
                 UpdateRouteReadout();
+                UpdateRollReadout();
                 UpdateTargetReadout();
                 LogTelemetry(ctrl.mainThrottle);
             }
@@ -1259,6 +1295,7 @@ namespace BoosterLandingComputer
                 if (holdStartedAt < 0.0)
                 {
                     holdStartedAt = now;
+                    EngageRollAlignment();
                     string until = activeWaypoint.WaitForRelease
                         ? "until released"
                         : $"{activeWaypoint.HoldSeconds:F0}s";
@@ -1295,7 +1332,97 @@ namespace BoosterLandingComputer
             holdStartedAt = -1.0;
             holdReleased = false;
 
-            if (!HasPendingWaypoints) phase = Phase.LandingBurn;
+            if (!HasPendingWaypoints)
+            {
+                // A vehicle with no hold point still has to arrive clocked, so the final burn
+                // engages alignment too. A hold is the better place for it -- stationary, with
+                // time in hand -- but it must not be the only one.
+                EngageRollAlignment();
+                phase = Phase.LandingBurn;
+            }
+        }
+
+        // Checks, at the moment a target is armed, that the catch being asked for is
+        // geometrically possible -- while there is still time to do something about it.
+        //
+        // This cannot happen in the editor, where it would be most useful: the two craft are
+        // never in the editor together, so neither one can measure itself against the other.
+        // Arming is the first moment both halves exist, and it is still well before the
+        // approach starts.
+        //
+        // Both of these are silent otherwise: a vehicle with no interface points says nothing.
+        private void ReportCatchGeometry(LandingPoint destination, Vessel owner)
+        {
+            if (destination.Role != MarkerRole.Catch) return;
+
+            LandingPointCatalog.GroupForVessel(owner, MarkerRole.Interface, destination.PointNumber, targetInterface);
+            if (targetInterface.Count == 0) return;
+
+            Vector3d targetCentroid, targetLine, ownCentroid, ownLine;
+            double targetSpacing, ownSpacing;
+            if (!LandingPointCatalog.TryGroupGeometry(targetInterface, vessel.mainBody,
+                    out targetCentroid, out targetLine, out targetSpacing)) return;
+
+            // Does the catch point actually sit between the arms? This is the mistake that
+            // stays invisible until a booster hovers politely beside the structure instead of
+            // inside it.
+            Vector3d radial = (targetCentroid - vessel.mainBody.position).normalized;
+            double offset = Vector3d.Exclude(radial, destination.WorldPosition(vessel.mainBody) - targetCentroid).magnitude;
+            if (offset > CatchPointInterfaceOffsetWarning)
+            {
+                ScreenMessages.PostScreenMessage(
+                    $"BLC: {destination.PointName} sits {offset:F1} m from the centre of "
+                    + $"Interface {destination.PointNumber}. The vehicle will be placed outside the arms.",
+                    10f, ScreenMessageStyle.UPPER_CENTER);
+            }
+
+            if (targetInterface.Count < 2) return;
+            if (!ResolveOwnInterfaceGroup())
+            {
+                ScreenMessages.PostScreenMessage(
+                    $"BLC: {owner.vesselName} offers Interface {destination.PointNumber}, but this "
+                    + "vehicle has no matching interface pair -- it will arrive at an arbitrary roll.",
+                    10f, ScreenMessageStyle.UPPER_CENTER);
+                return;
+            }
+
+            if (!LandingPointCatalog.TryGroupGeometry(ownInterface, vessel.mainBody,
+                    out ownCentroid, out ownLine, out ownSpacing)) return;
+
+            // Spacings that disagree cannot mate however well the vehicle is flown, and no
+            // amount of flight testing will reveal why. A single point could never report this.
+            double mismatch = Math.Abs(ownSpacing - targetSpacing);
+            double allowed = Math.Max(InterfaceSpacingAbsoluteTolerance,
+                InterfaceSpacingRelativeTolerance * Math.Max(ownSpacing, targetSpacing));
+
+            if (mismatch > allowed)
+            {
+                ScreenMessages.PostScreenMessage(
+                    $"BLC: this vehicle's interface points are {ownSpacing:F2} m apart; "
+                    + $"{owner.vesselName} Interface {destination.PointNumber} is {targetSpacing:F2} m. "
+                    + "These cannot mate.",
+                    12f, ScreenMessageStyle.UPPER_CENTER);
+            }
+            else
+            {
+                ScreenMessages.PostScreenMessage(
+                    $"BLC: interface geometry matches ({ownSpacing:F2} m).",
+                    5f, ScreenMessageStyle.UPPER_CENTER);
+            }
+        }
+
+        private void EngageRollAlignment()
+        {
+            if (rollAlignmentEngaged) return;
+            rollAlignmentEngaged = true;
+
+            Quaternion unused;
+            if (TryBuildRollAlignedRotation(LocalRadial(), out unused))
+            {
+                ScreenMessages.PostScreenMessage(
+                    $"BLC aligning to Interface {targetPointNumber} ({rollErrorDegrees:F0} deg to turn).",
+                    6f, ScreenMessageStyle.UPPER_CENTER);
+            }
         }
 
         // Lets a hold end early. Exposed as a method as well as a button so ground equipment
@@ -1669,6 +1796,106 @@ namespace BoosterLandingComputer
         // SAS auto-modes (Retrograde etc.) read the navball's global orbit/surface display
         // mode, which is meaningless for a vessel that isn't camera-focused. Driving SAS's
         // direction lock directly avoids that, and avoids hand-built quaternions entirely.
+        // Builds the full attitude the vehicle should hold: the thrust axis the guidance law
+        // asked for, plus the roll that puts its prongs over the arms.
+        //
+        // Stock SAS can do this and the existing code deliberately avoids it, for a reason that
+        // no longer applies. SetTargetOrientation constrains one axis and leaves roll free;
+        // locked mode chases a full quaternion through three separate PIDs (pitch, roll and
+        // yaw) and so controls all three axes. The catch was that lockedRotation is captured
+        // once when fly-by-wire connects, which freezes the vehicle to a stale attitude. Writing
+        // it fresh every tick turns the same flag from a trap into the mechanism.
+        //
+        // Returns false whenever there is nothing to align to, and the caller then falls back
+        // to the single-axis path that has always been used -- a vehicle with no interface
+        // points flies exactly as it did before.
+        private bool TryBuildRollAlignedRotation(Vector3d desiredUpWorld, out Quaternion rotation)
+        {
+            rotation = Quaternion.identity;
+
+            // Cleared up front: every early return below means "no alignment available", and
+            // leaving the last good figure in place would have the readout quietly reporting a
+            // measurement that is no longer being made.
+            rollErrorDegrees = -1.0;
+
+            if (!rollAlignmentEngaged || vessel == null || vessel.ReferenceTransform == null) return false;
+
+            Vessel owner = FindTargetVessel();
+            if (owner == null) return false;
+
+            LandingPointCatalog.GroupForVessel(owner, MarkerRole.Interface, targetPointNumber, targetInterface);
+            if (targetInterface.Count < 2) return false;
+            if (!ResolveOwnInterfaceGroup()) return false;
+
+            Vector3d targetCentroid, targetLine, ownCentroid, ownLine;
+            double targetSpacing, ownSpacing;
+            if (!LandingPointCatalog.TryGroupGeometry(targetInterface, vessel.mainBody,
+                    out targetCentroid, out targetLine, out targetSpacing)) return false;
+            if (!LandingPointCatalog.TryGroupGeometry(ownInterface, vessel.mainBody,
+                    out ownCentroid, out ownLine, out ownSpacing)) return false;
+
+            Vector3 up = ((Vector3)desiredUpWorld).normalized;
+            if (up.sqrMagnitude < 1e-6f) return false;
+
+            // Both lines are flattened into the plane the vehicle rolls in, since only the
+            // component across the thrust axis says anything about clock angle.
+            Vector3 targetFlat = Vector3.ProjectOnPlane((Vector3)targetLine, up);
+            Vector3 ownFlat = Vector3.ProjectOnPlane((Vector3)ownLine, up);
+            if (targetFlat.sqrMagnitude < 1e-8f || ownFlat.sqrMagnitude < 1e-8f) return false;
+            targetFlat.Normalize();
+            ownFlat.Normalize();
+
+            // The points of a pair are interchangeable, so a line and its reverse mean the same
+            // thing. Taking whichever already faces the way the vehicle does picks the nearer of
+            // the two valid alignments -- worst-case roll of 90 degrees instead of 180, and no
+            // watching a booster turn 179 degrees when one would have done.
+            if (Vector3.Dot(ownFlat, targetFlat) < 0f) targetFlat = -targetFlat;
+
+            rollErrorDegrees = Vector3.Angle(ownFlat, targetFlat);
+
+            // Where the vehicle's own interface line lies in its own frame. This is fixed by
+            // where the prongs are bolted on, so it is the bridge between "which way the hull
+            // is facing" and "which way the prongs are facing".
+            Vector3 lineLocal = vessel.ReferenceTransform.InverseTransformDirection(ownFlat);
+            Vector3 lineLocalFlat = Vector3.ProjectOnPlane(lineLocal, Vector3.up);
+            if (lineLocalFlat.sqrMagnitude < 1e-8f) return false;
+            lineLocalFlat.Normalize();
+
+            // SignedAngle and AngleAxis are defined against each other -- AngleAxis(SignedAngle(
+            // a, b, axis), axis) maps a onto b -- so pairing them keeps this correct without
+            // having to reason about handedness, which is the standard way to get it backwards.
+            float alpha = Vector3.SignedAngle(Vector3.forward, lineLocalFlat, Vector3.up);
+            Vector3 targetForward = Quaternion.AngleAxis(-alpha, up) * targetFlat;
+            if (targetForward.sqrMagnitude < 1e-8f) return false;
+
+            rotation = Quaternion.LookRotation(targetForward, up);
+            return true;
+        }
+
+        // The vehicle's own half of the pairing. Prefers the group whose number matches the
+        // catch being flown to; failing that, accepts a sole interface group, because a booster
+        // with exactly one set of prongs has said all it needs to and should not be made to
+        // match numbers with a tower it has never met.
+        private bool ResolveOwnInterfaceGroup()
+        {
+            LandingPointCatalog.GroupForVessel(vessel, MarkerRole.Interface, targetPointNumber, ownInterface);
+            if (ownInterface.Count >= 2) return true;
+
+            LandingPointCatalog.ForVessel(vessel, interfaceScan);
+            ownInterface.Clear();
+
+            int number = int.MinValue;
+            for (int i = 0; i < interfaceScan.Count; i++)
+            {
+                if (interfaceScan[i].Role != MarkerRole.Interface) continue;
+                if (number == int.MinValue) number = interfaceScan[i].PointNumber;
+                else if (interfaceScan[i].PointNumber != number) return false; // more than one group: ambiguous
+                ownInterface.Add(interfaceScan[i]);
+            }
+
+            return ownInterface.Count >= 2;
+        }
+
         private void HoldDirection(Vector3d worldDirection, bool resetPid)
         {
             if (worldDirection.magnitude < 1e-6) return;
@@ -1698,8 +1925,18 @@ namespace BoosterLandingComputer
             // changes every tick via SetTargetOrientation, so lockedMode must stay false; that's
             // the branch that actually reads targetOrientation every tick.
             var sas = autopilot.SAS;
-            sas.lockedMode = false;
-            sas.SetTargetOrientation((Vector3)filteredDirection, resetPid);
+
+            Quaternion aligned;
+            if (TryBuildRollAlignedRotation(filteredDirection, out aligned))
+            {
+                sas.lockedMode = true;
+                sas.lockedRotation = aligned;
+            }
+            else
+            {
+                sas.lockedMode = false;
+                sas.SetTargetOrientation((Vector3)filteredDirection, resetPid);
+            }
         }
     }
 }

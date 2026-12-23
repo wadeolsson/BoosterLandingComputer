@@ -23,6 +23,10 @@ namespace BoosterLandingComputer
         // Points need to be told apart in a target list, and KSP has no stock text-entry UI for
         // a part field. A number the player can dial is the whole mechanism: it reads out as
         // "Catch 1", "Catch 2", which is all a target list needs, and costs no custom GUI.
+        // For most roles this tells points apart. For interface points it does the opposite:
+        // it binds them together. Points sharing a number are one reference described by
+        // several points -- one per prong, one per arm -- and a pair states an orientation
+        // that no single point can.
         [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Point Number")]
         [UI_FloatRange(minValue = 1f, maxValue = 16f, stepIncrement = 1f)]
         public float pointNumber = 1f;
@@ -270,6 +274,11 @@ namespace BoosterLandingComputer
                     return "Marks a volume to stay out of.";
                 case MarkerRole.Divert:
                     return "Marks where to go if the approach is waved off.";
+                case MarkerRole.Interface:
+                    return "Mating geometry. Fit these in matching numbers to both halves of a "
+                         + "catch -- one per prong, one per arm -- and the pair states which way "
+                         + "the vehicle must face. Sets orientation only; the catch point still "
+                         + "decides where the vehicle goes.";
                 default:
                     return "A placeable reference point.";
             }
