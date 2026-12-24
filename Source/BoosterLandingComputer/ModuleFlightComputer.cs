@@ -101,6 +101,7 @@ namespace BoosterLandingComputer
         private int rollFlipCount;
 
         private bool captureHoldSettled;
+        private double captureSupportedFor;
         private bool captureHoldPropellantWarned;
         private bool rollAlignmentEngaged;
         private double rollErrorDegrees = -1.0;
@@ -252,6 +253,13 @@ namespace BoosterLandingComputer
         private const double CaptureSettledDistance = 2.5;
         private const double CaptureSettledSpeed = 1.5;
 
+        // How long the vehicle has to register as resting on something before the hold gives up
+        // the engines. KSP flickers between LANDED and FLYING for a vehicle supported by another
+        // craft's structure -- the catch flight spent 51 of 145 samples LANDED while sitting
+        // perfectly still -- so this accumulates the landed time rather than asking for it
+        // consecutively, and the flicker stops mattering.
+        private const double CaptureSupportedSeconds = 1.0;
+
         // How much worse the alignment being flown has to get before the other one is taken
         // instead: 105 degrees, i.e. 15 degrees past the point where they are equally good.
         // Any margin at all stops the chatter; this one costs at most 15 degrees of extra turn
@@ -315,6 +323,7 @@ namespace BoosterLandingComputer
             rollAlignmentEngaged = false;
             captureHoldPropellantWarned = false;
             captureHoldSettled = false;
+            captureSupportedFor = 0.0;
             rollFlipped = false;
             rollFlipDecided = false;
             rollFlipCount = 0;
@@ -329,7 +338,32 @@ namespace BoosterLandingComputer
         [KSPEvent(guiActive = true, guiName = "Stop Computer", active = false)]
         public void StopComputer()
         {
+            // The button: hand the vehicle back as it is. A player stopping the computer by
+            // hand is taking over, and having the throttle drop out from under them at that
+            // moment is its own kind of surprise.
+            StopComputer(false);
+        }
+
+        // cutThrottle distinguishes the endings that mean "the flight is over" from the one
+        // that means "you have control". Detaching from OnFlyByWire only stops this module
+        // writing the throttle -- it does not set it to anything, so whatever was last
+        // commanded stands. For a vehicle that has just been caught that is a live engine
+        // under a tower, which is how a successful capture still ended with the booster
+        // burning: the coupling handler stopped the computer and nothing cut the thrust.
+        private void StopComputer(bool cutThrottle)
+        {
             if (!computerActive) return;
+
+            if (cutThrottle)
+            {
+                lastCommandedThrottle = 0f;
+                if (vessel.ctrlState != null) vessel.ctrlState.mainThrottle = 0f;
+                if (vessel.isActiveVessel && FlightInputHandler.state != null)
+                {
+                    FlightInputHandler.state.mainThrottle = 0f;
+                }
+            }
+
             computerActive = false;
             phase = Phase.Idle;
             phaseReadout = phase.ToString();
@@ -838,9 +872,9 @@ namespace BoosterLandingComputer
             }
 
             ScreenMessages.PostScreenMessage(
-                "BLC: captured. Releasing control.",
+                "BLC: captured. Engines off, releasing control.",
                 8f, ScreenMessageStyle.UPPER_CENTER);
-            StopComputer();
+            StopComputer(true);
         }
 
         // What ground equipment is allowed to ask about an inbound vehicle. Exposed as methods
@@ -1294,6 +1328,39 @@ namespace BoosterLandingComputer
                     "BLC: parked at the catch point.", 8f, ScreenMessageStyle.UPPER_CENTER);
             }
 
+            // Resting on the arms is a catch, whether or not anything welded.
+            //
+            // The grapple coupling is the clean ending, but it is not the only one: a booster
+            // can come to rest on structure with no capture at all, and then this phase holds
+            // it there under power for as long as the tanks last. The last flight did exactly
+            // that -- stopped dead, 0.1 m from the point, roll error down to 0.0 degrees,
+            // sitting on the arms at 28% throttle with nothing left to do. Something is holding
+            // the vehicle up; it does not need the engines to.
+            //
+            // Deliberately not a touchdown: touchdown means the ground. This is the same
+            // ending the coupling takes, reached by the vehicle noticing it is supported.
+            if (captureHoldSettled && vessel.LandedOrSplashed)
+            {
+                captureSupportedFor += TimeWarp.fixedDeltaTime;
+
+                if (captureSupportedFor >= CaptureSupportedSeconds)
+                {
+                    ctrl.mainThrottle = 0f;
+
+                    try { LogTelemetry(0f); }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning("[BLC] Could not log the resting sample: " + e.Message);
+                    }
+
+                    ScreenMessages.PostScreenMessage(
+                        "BLC: resting on the catch structure. Engines off, releasing control.",
+                        8f, ScreenMessageStyle.UPPER_CENTER);
+                    StopComputer(true);
+                    return;
+                }
+            }
+
             // Hovering is not free, and unlike every other phase this one has no natural end.
             // Saying so once gives the player somewhere to go before the tanks decide for them.
             if (!captureHoldPropellantWarned
@@ -1657,8 +1724,11 @@ namespace BoosterLandingComputer
 
         private void RunTouchdown(FlightCtrlState ctrl)
         {
+            // Zeroing ctrl only zeroes this tick's command, and the module stops being asked
+            // after StopComputer detaches -- so on its own that leaves the last throttle the
+            // vessel was given standing on a vehicle that has just landed.
             ctrl.mainThrottle = 0f;
-            StopComputer();
+            StopComputer(true);
         }
 
         // How far there is left to stop in.

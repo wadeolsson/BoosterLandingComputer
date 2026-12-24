@@ -64,6 +64,19 @@ namespace BoosterLandingComputer
             if (direction.sqrMagnitude < 1e-6f) direction = Vector3.up;
             direction.Normalize();
 
+            // Under "model", not under the part. Part.FindModelTransform does not search the
+            // part's children -- it searches the children of the part's "model" child:
+            //
+            //     FindModelTransform(name) => FindHeirarchyTransform(partTransform.Find("model"), name)
+            //
+            // A node parented straight to part.transform is a sibling of "model" and the lookup
+            // cannot see it, which is the same failure as naming a transform that does not
+            // exist: ModuleGrappleNode falls back to the part transform and rays off into
+            // nowhere. The first version of this file got that wrong and cost a flight that had
+            // already done the hard part.
+            Transform model = part.transform.Find("model");
+            Transform parent = model != null ? model : part.transform;
+
             // Reuse rather than stack up a new child every time OnStart runs -- it runs again
             // on every scene load, and on revert, and on undocking.
             if (node == null)
@@ -73,7 +86,7 @@ namespace BoosterLandingComputer
             }
 
             node.name = nodeName;
-            node.SetParent(part.transform, false);
+            node.SetParent(parent, false);
             node.localPosition = direction * captureOffset;
 
             // LookRotation needs an up that is not the direction itself, or it returns identity
@@ -84,7 +97,12 @@ namespace BoosterLandingComputer
                 : Vector3.forward;
             node.localRotation = Quaternion.LookRotation(direction, Vector3.Cross(direction, reference));
 
-            nodeReadout = $"{nodeName} -> {Describe(direction)}";
+            // Says whether the grapple will actually find it, because "built" and "findable"
+            // were different things here and only the log knew.
+            bool findable = part.FindModelTransform(nodeName) != null;
+            nodeReadout = findable
+                ? $"{Describe(direction)}"
+                : $"{Describe(direction)} -- NOT FOUND BY GRAPPLE";
         }
 
         private static Vector3 ParseDirection(string value)
