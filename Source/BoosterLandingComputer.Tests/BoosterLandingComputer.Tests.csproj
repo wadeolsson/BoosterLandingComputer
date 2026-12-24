@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Unit tests for the parts of the mod that are plain C#.
+
+       The Core classes are compiled in by link rather than by referencing the mod assembly,
+       which is the whole reason they were written KSP-free: referencing the real assembly
+       would drag in Assembly-CSharp and UnityEngine, and those cannot run outside the game.
+       If a Core file ever needs a KSP type, this project stops building, which is the
+       warning we want, exactly when we want it. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>BoosterLandingComputer.Tests</AssemblyName>
+    <RootNamespace>BoosterLandingComputer.Tests</RootNamespace>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="../BoosterLandingComputer/Core/*.cs" Link="Core/%(Filename).cs" />
+  </ItemGroup>
+
+</Project>
