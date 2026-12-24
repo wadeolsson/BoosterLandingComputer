@@ -8,9 +8,27 @@
     <Nullable>disable</Nullable>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
-    <KspManagedDir>/Users/wade/Library/Application Support/Steam/steamapps/common/Kerbal Space Program LandingMod/KSP.app/Contents/Resources/Data/Managed</KspManagedDir>
-    <KspPluginsDir>/Users/wade/Documents/KSPMods/BoosterLandingComputer/GameData/BoosterLandingComputer/Plugins</KspPluginsDir>
   </PropertyGroup>
+
+  <!-- Where this machine keeps KSP. Set these in Local.props, which is not committed:
+       every developer's install is somewhere different, and hard-coding one person's
+       home directory both breaks the build for everyone else and publishes their
+       username. See Local.props.example. -->
+  <Import Project="Local.props" Condition="Exists('Local.props')" />
+
+  <PropertyGroup>
+    <!-- The copy of KSP to compile against. -->
+    <KspManagedDir Condition="'$(KspManagedDir)' == ''">$(KSP_MANAGED_DIR)</KspManagedDir>
+
+    <!-- Where the built DLL is dropped. Defaults to this repo's own GameData, which is what
+         a symlinked install wants; override it to deploy straight into a real install. -->
+    <KspPluginsDir Condition="'$(KspPluginsDir)' == ''">$(MSBuildThisFileDirectory)../../GameData/BoosterLandingComputer/Plugins</KspPluginsDir>
+  </PropertyGroup>
+
+  <Target Name="CheckKspManagedDir" BeforeTargets="ResolveAssemblyReferences"
+          Condition="'$(KspManagedDir)' == '' Or !Exists('$(KspManagedDir)')">
+    <Error Text="KspManagedDir is not set or does not exist ('$(KspManagedDir)'). Copy Source/BoosterLandingComputer/Local.props.example to Local.props and point it at your KSP install's Managed folder, or set the KSP_MANAGED_DIR environment variable." />
+  </Target>
 
   <ItemGroup>
     <Reference Include="Assembly-CSharp">

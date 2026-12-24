@@ -1,0 +1,14 @@
+<!-- Copy to Local.props and edit. Local.props is not committed, so your paths stay yours.
+
+     KspManagedDir is the folder holding Assembly-CSharp.dll inside your KSP install:
+       macOS   KSP.app/Contents/Resources/Data/Managed
+       Windows KSP_x64_Data/Managed
+       Linux   KSP_Data/Managed
+
+     KspPluginsDir is where the built DLL is copied. Leave it out to drop it in this
+     repo's own GameData, which is right if your install symlinks to it. -->
+<Project>
+  <PropertyGroup>
+    <KspManagedDir>/path/to/Kerbal Space Program/KSP.app/Contents/Resources/Data/Managed</KspManagedDir>
+  </PropertyGroup>
+</Project>

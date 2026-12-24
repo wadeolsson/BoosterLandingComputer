@@ -10,3 +10,10 @@ Source/**/bin/
 
 # Packaged releases
 dist/
+
+# Per-machine KSP paths (see Local.props.example)
+Local.props
+
+# Python bytecode from the tools
+__pycache__/
+*.pyc
