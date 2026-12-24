@@ -1082,6 +1082,10 @@ namespace BoosterLandingComputer
         {
             Vector3d horizontalVelocity = Vector3d.Exclude(LocalRadial(), vessel.srf_velocity);
 
+            double actualThrustKn;
+            int enginesIgnited;
+            SampleEngineOutput(out actualThrustKn, out enginesIgnited);
+
             logger.LogSample(new FlightSample
             {
                 Ut = Planetarium.GetUniversalTime(),
@@ -1110,6 +1114,8 @@ namespace BoosterLandingComputer
                 RollFlipped = rollFlipped,
                 RollFlipCount = rollFlipCount,
                 RollCommandDegrees = rollCommandDegrees,
+                ActualThrustKn = actualThrustKn,
+                EnginesIgnited = enginesIgnited,
                 IsActiveVessel = vessel.isActiveVessel,
                 Packed = vessel.packed,
                 Controllable = vessel.IsControllable,
@@ -2050,6 +2056,31 @@ namespace BoosterLandingComputer
 
             activeEnginesUt = ut;
             return activeEngines;
+        }
+
+        // Engine output, from a raw walk of every engine on the vessel.
+        //
+        // Separate from ActiveEngines() on purpose: that list exists to answer "what can I
+        // steer with" and filters accordingly. This one exists to answer "did anything
+        // happen", and for that an engine that is lit but flamed out has to be visible.
+        private void SampleEngineOutput(out double thrustKn, out int ignited)
+        {
+            thrustKn = 0.0;
+            ignited = 0;
+
+            var parts = vessel.parts;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var modules = parts[i].Modules;
+                for (int j = 0; j < modules.Count; j++)
+                {
+                    var engine = modules[j] as ModuleEngines;
+                    if (engine == null) continue;
+
+                    thrustKn += engine.finalThrust;
+                    if (engine.EngineIgnited) ignited++;
+                }
+            }
         }
 
         private double EstimateMaxThrustAccel()

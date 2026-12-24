@@ -55,6 +55,19 @@ namespace BoosterLandingComputer
         public bool IsActiveVessel;
         public bool Packed;
         public bool Controllable;
+
+        // What the engines actually did, as opposed to what they could have done.
+        //
+        // maxThrustAccel is capability: it is computed from maxThrust and reads the same
+        // whether the engine is lit or cold, so it cannot tell a throttle command that reached
+        // the engines from one that was written and ignored. finalThrust is the output.
+        //
+        // The ignited count is taken separately from a raw walk of the parts rather than from
+        // the guidance's own engine list, which already filters on ignited and not-flamed-out.
+        // Reusing that list would make an empty one ambiguous between "nothing lit" and
+        // "everything flamed out", which are different faults.
+        public double ActualThrustKn;
+        public int EnginesIgnited;
         public string Situation;
     }
 
@@ -85,7 +98,8 @@ namespace BoosterLandingComputer
                               "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
                               "rollErrorDegrees,rollSignedDegrees,rollFlipped," +
                               "rollFlipCount,rollCommandDegrees,targetSpeed,closingSpeed," +
-                              "active,packed,controllable,situation");
+                              "active,packed,controllable,actualThrust,enginesIgnited," +
+                              "situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -109,6 +123,7 @@ namespace BoosterLandingComputer
                 s.RollFlipCount.ToString(), s.RollCommandDegrees.ToString("F2"),
                 s.TargetSpeed.ToString("F2"), s.ClosingSpeed.ToString("F2"),
                 s.IsActiveVessel ? "1" : "0", s.Packed ? "1" : "0", s.Controllable ? "1" : "0",
+                s.ActualThrustKn.ToString("F2"), s.EnginesIgnited.ToString(),
                 s.Situation));
             writer.Flush();
         }
