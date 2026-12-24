@@ -179,12 +179,60 @@ The trigger readout says which case it is:
 |---|---|
 | `No traffic` | nothing with a running computer is out there |
 | `Not targeting this vessel` | a vehicle is inbound, but to a coordinate or another tower's marker |
+| `Traffic, but not to point N` | a vehicle is inbound to this tower, but to a different point than this rule watches |
 | `Not yet holding -- armed` | linked up, waiting for the booster to park |
 | `Holding -- firing` | fired |
 
 Also check **Fires Group** against the group the KAL-1000 motion is actually
 bound to. A trigger pulling an unused action group looks identical to one that
 works.
+
+### More than one booster at a time
+
+A tower can expect several vehicles at once. They are told apart by the point
+each one is flying to, which is what the trigger's **Watches** setting selects:
+
+- `Any inbound vehicle` -- the default, and what a single-point tower wants.
+- `Vehicle bound for point N` -- only the vehicle whose *destination* is this
+  tower's catch/hold point N.
+
+So a pad serving two side boosters gets `Catch 1` and `Catch 2` markers, one arm
+pair bound to each, and a trigger per pair watching its own number. The match is
+on the vehicle's final destination, not the leg it is currently flying, so a
+booster three gates out already counts as inbound and the arms get their warning
+early.
+
+With more than one vehicle on the way, the trigger readout names the one it has
+latched onto -- worth checking before trusting two boosters to one tower.
+
+### Catching on something that moves
+
+The computer re-resolves its target marker every tick, so a droneship making way
+is a legal target: it flies at the deck, not at the water. It also matches the
+point's velocity rather than just closing on its position, which is the
+difference between landing on a barge and trailing behind one.
+
+That matters more than it sounds. Without it the vehicle settles wherever the
+position term alone can hold it, which is the barge's speed divided by the
+lateral gain -- about **8 m of standing error for every m/s the deck is making**,
+so 42 m behind a 5 m/s barge, against a capture radius of 2.5 m. See
+`tools/droneship_lead_sim.py`.
+
+Two things to know:
+
+- **The owning vessel must be loaded.** Unloaded, the catalog can only report the
+  snapshot the markers saved when the vessel went off rails, which does not move
+  however fast the barge is going. The target readout says `tracking` when the
+  marker is live and `last known` when it is not, and adds `moving N m/s` when
+  the estimator can see the deck move. `PhysicsRangeManager` keeps vessels
+  unpacked to 50 km, so this is usually fine -- but a barge a hundred kilometres
+  downrange is a saved position, not a moving one.
+- **Holding is judged relative to the deck.** A booster parked three metres above
+  a barge doing 8 m/s is holding perfectly as far as the arms are concerned, and
+  the `Holding` trigger reads it that way.
+
+The same machinery covers a marker riding a robotic arm, because an arm that
+moves moves the point: the vehicle follows the arm.
 
 ### Interface point spacing
 

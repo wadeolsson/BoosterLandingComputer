@@ -37,6 +37,13 @@ namespace BoosterLandingComputer
         public bool RollFlipped;
         public int RollFlipCount;
         public double RollCommandDegrees;
+
+        // How fast the point being flown at is itself moving, and how fast the vehicle is
+        // moving relative to it. A droneship catch is judged by the second number; the first
+        // is there to show whether the estimator saw the deck move at all, which is the thing
+        // that fails silently if the owning vessel is unloaded.
+        public double TargetSpeed;
+        public double ClosingSpeed;
         public string Situation;
     }
 
@@ -66,7 +73,7 @@ namespace BoosterLandingComputer
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
                               "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
                               "rollErrorDegrees,rollSignedDegrees,rollFlipped," +
-                              "rollFlipCount,rollCommandDegrees,situation");
+                              "rollFlipCount,rollCommandDegrees,targetSpeed,closingSpeed,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -87,7 +94,8 @@ namespace BoosterLandingComputer
                 Csv(s.RemainingBurnSeconds), Csv(s.RequiredBurnSeconds),
                 s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"),
                 s.RollSignedDegrees.ToString("F2"), s.RollFlipped ? "1" : "0",
-                s.RollFlipCount.ToString(), s.RollCommandDegrees.ToString("F2"), s.Situation));
+                s.RollFlipCount.ToString(), s.RollCommandDegrees.ToString("F2"),
+                s.TargetSpeed.ToString("F2"), s.ClosingSpeed.ToString("F2"), s.Situation));
             writer.Flush();
         }
 

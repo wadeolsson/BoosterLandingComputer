@@ -115,6 +115,17 @@ namespace BoosterLandingComputer
         private bool holdReleased;
         private LandingPoint activeWaypoint;
         private readonly List<LandingPoint> markerScratch = new List<LandingPoint>();
+
+        // The tracked point's own velocity over the ground, and the sample it was measured
+        // from. Not persisted: it is re-derived within a second of the computer starting, and
+        // a velocity restored from a save would be a claim about motion that happened before
+        // the scene existed.
+        private Vector3d trackedTargetVelocity = Vector3d.zero;
+        private string targetVelocityPointName = "";
+        private double targetVelocitySampledAt = -1.0;
+        private double targetVelocityLastLatitude;
+        private double targetVelocityLastLongitude;
+        private double targetVelocityLastAltitude;
         private double boostbackStartTime;
         private double bestBoostbackMiss = double.MaxValue;
         private BoostbackStage boostbackStage = BoostbackStage.Reorient;
@@ -287,6 +298,22 @@ namespace BoosterLandingComputer
         // law still arrests cleanly at 50; it first fails to at 80, so this keeps real headroom.
         private const double ApproachMaxDescentSpeed = 35.0;
         private const double ApproachVerticalKp = 1.6;
+        // How quickly the target's own motion is believed. It is measured by differencing
+        // the marker's position, so it carries whatever jitter the marker's transform has;
+        // half a second of smoothing costs a droneship under way almost nothing (its velocity
+        // is near constant) and keeps arm wobble out of the steering demand.
+        private const double TargetVelocityFilterSeconds = 0.5;
+
+        // Samples further apart than this are not a velocity. A scene change, a warp, or a
+        // vessel going off rails and back leaves a gap, and dividing a position jump by it
+        // would invent a speed the target never had.
+        private const double TargetVelocityMaxGap = 1.0;
+
+        // Nothing a vehicle can land on moves this fast. Anything above it is a resolution
+        // artefact -- the marker was re-resolved to a different part, or the owning vessel
+        // was repacked -- and is discarded rather than steered on.
+        private const double TargetVelocityMax = 200.0;
+
         private const double ApproachLateralKp = 0.12;
         private const double ApproachLateralKd = 0.75;
         private const double ApproachMaxTiltDegrees = 25.0;
@@ -611,6 +638,7 @@ namespace BoosterLandingComputer
             targetPointNumber = point.PointNumber;
             trackedTargetLive = point.Live;
             trackedTargetLostWarned = false;
+            ForgetTrackedTargetVelocity();
 
             targetLatitude = point.Latitude;
             targetLongitude = point.Longitude;
@@ -647,6 +675,7 @@ namespace BoosterLandingComputer
                 // resolved coordinates stand, because a vehicle mid-descent needs somewhere to
                 // go, and the spot the target used to occupy is the best guess available.
                 WarnTrackedTargetLost("target vessel is no longer there");
+                ForgetTrackedTargetVelocity();
                 return;
             }
 
@@ -682,10 +711,84 @@ namespace BoosterLandingComputer
                 targetAltitude = point.Altitude;
                 targetName = point.DisplayName;
                 trackedTargetLive = point.Live;
+                UpdateTrackedTargetVelocity(wanted);
                 return;
             }
 
             WarnTrackedTargetLost($"{wanted} is no longer reported by {owner.vesselName}");
+        }
+
+        // The tracked point's velocity over the ground, estimated by differencing its own
+        // resolved position.
+        //
+        // Differencing the position rather than reading the owning vessel's velocity is what
+        // makes this work for more than barges: a marker riding a robotic arm moves relative
+        // to the vessel carrying it, and a vehicle flying at that marker has to follow the
+        // arm, not the tower. Both show up here for free because both move the point.
+        //
+        // The difference is taken in geodetic terms and converted at the current tick, so the
+        // planet's rotation and the floating origin cancel: both ends of the sample are
+        // evaluated in the same frame, in the same instant, and what is left is motion over
+        // the ground -- the same frame srf_velocity is in, which is where it gets used.
+        private void UpdateTrackedTargetVelocity(string pointName)
+        {
+            double now = Planetarium.GetUniversalTime();
+
+            // A leg change moves the tracked point tens of metres in one tick. That is the
+            // route advancing, not the gate sprinting, so the estimate restarts rather than
+            // reporting the jump as speed.
+            bool restart = pointName != targetVelocityPointName
+                || targetVelocitySampledAt < 0.0
+                || now - targetVelocitySampledAt > TargetVelocityMaxGap;
+
+            if (restart)
+            {
+                trackedTargetVelocity = Vector3d.zero;
+                targetVelocityPointName = pointName;
+                targetVelocitySampledAt = now;
+                targetVelocityLastLatitude = targetLatitude;
+                targetVelocityLastLongitude = targetLongitude;
+                targetVelocityLastAltitude = targetAltitude;
+                return;
+            }
+
+            double dt = now - targetVelocitySampledAt;
+            if (dt <= 1e-4) return;
+
+            CelestialBody body = vessel.mainBody;
+            Vector3d previous = body.GetWorldSurfacePosition(targetVelocityLastLatitude,
+                targetVelocityLastLongitude, targetVelocityLastAltitude);
+            Vector3d current = body.GetWorldSurfacePosition(targetLatitude, targetLongitude,
+                targetAltitude);
+
+            Vector3d sample = (current - previous) / dt;
+            if (sample.magnitude > TargetVelocityMax) sample = Vector3d.zero;
+
+            double alpha = Clamp(dt / TargetVelocityFilterSeconds, 0.0, 1.0);
+            trackedTargetVelocity += (sample - trackedTargetVelocity) * alpha;
+
+            targetVelocitySampledAt = now;
+            targetVelocityLastLatitude = targetLatitude;
+            targetVelocityLastLongitude = targetLongitude;
+            targetVelocityLastAltitude = targetAltitude;
+        }
+
+        // What the guidance should treat the target's motion as.
+        //
+        // Zero unless the marker is being read live. An unloaded vessel yields the snapshot it
+        // persisted when it went off rails, which does not move however fast the barge was
+        // going -- and a snapshot that updates in jumps when the vessel reloads would otherwise
+        // read as enormous velocity at exactly the wrong moment.
+        public Vector3d TrackedTargetVelocity()
+        {
+            return trackedTargetLive ? trackedTargetVelocity : Vector3d.zero;
+        }
+
+        private void ForgetTrackedTargetVelocity()
+        {
+            trackedTargetVelocity = Vector3d.zero;
+            targetVelocityPointName = "";
+            targetVelocitySampledAt = -1.0;
         }
 
         private void WarnTrackedTargetLost(string reason)
@@ -737,6 +840,7 @@ namespace BoosterLandingComputer
             targetVesselId = "";
             targetPointName = "";
             trackedTargetLive = false;
+            ForgetTrackedTargetVelocity();
 
             // A fixed place has no gates and no holds -- there is nothing on the way to it.
             route.Clear();
@@ -815,7 +919,10 @@ namespace BoosterLandingComputer
             bool tracking = !string.IsNullOrEmpty(targetVesselId);
             string suffix = tracking ? (trackedTargetLive ? ", tracking" : ", last known") : "";
 
-            targetReadout = $"{targetName} ({distance}{suffix})";
+            Vector3d motion = TrackedTargetVelocity();
+            string moving = motion.magnitude >= 0.5 ? $", moving {motion.magnitude:F1} m/s" : "";
+
+            targetReadout = $"{targetName} ({distance}{suffix}{moving})";
         }
 
         public override void OnStart(StartState state)
@@ -1003,6 +1110,8 @@ namespace BoosterLandingComputer
                 RollFlipped = rollFlipped,
                 RollFlipCount = rollFlipCount,
                 RollCommandDegrees = rollCommandDegrees,
+                TargetSpeed = TrackedTargetVelocity().magnitude,
+                ClosingSpeed = (vessel.srf_velocity - TrackedTargetVelocity()).magnitude,
                 // Whether the vehicle is still flying is a fact the game already knows, and
                 // recording it ends the guesswork over how a log finished. Without it a flight
                 // that touched down and one whose log simply stopped are the same few numbers,
@@ -1313,15 +1422,22 @@ namespace BoosterLandingComputer
                     8f, ScreenMessageStyle.UPPER_CENTER);
             }
 
-            double distanceToPoint = HoldStationAt(TargetWorldPosition(), targetAltitude, ctrl,
-                enteringPhase);
+            double distanceToPoint = HoldStationAt(TargetWorldPosition(), targetAltitude,
+                TrackedTargetVelocity(), ctrl, enteringPhase);
 
             // Once settled, stay settled. Arms take a second or two to swing, and a booster
             // that drifts 3 m during the swing has not stopped being the thing they were sent
             // to close on -- dropping the flag mid-motion would strand a half-closed arm.
+            // Settled means still *relative to the thing catching it*, not still over the
+            // ground. A booster parked three metres above a barge making eight metres a second
+            // is holding perfectly as far as the arms are concerned, and judging it by absolute
+            // speed would leave it flagged as manoeuvring for the whole catch -- so the arms,
+            // which wait on this flag, would never close.
+            double settleSpeed = (vessel.srf_velocity - TrackedTargetVelocity()).magnitude;
+
             if (!captureHoldSettled
                 && distanceToPoint <= CaptureSettledDistance
-                && vessel.srfSpeed <= CaptureSettledSpeed)
+                && settleSpeed <= CaptureSettledSpeed)
             {
                 captureHoldSettled = true;
                 ScreenMessages.PostScreenMessage(
@@ -1393,7 +1509,8 @@ namespace BoosterLandingComputer
             }
 
             Vector3d waypointPosition = activeWaypoint.WorldPosition(vessel.mainBody);
-            double distance = HoldStationAt(waypointPosition, activeWaypoint.Altitude, ctrl, enteringPhase);
+            double distance = HoldStationAt(waypointPosition, activeWaypoint.Altitude,
+                TrackedTargetVelocity(), ctrl, enteringPhase);
 
             WarnIfApproachUnarrestable(activeWaypoint.Altitude - vessel.altitude,
                 EstimateMaxThrustAccel(), vessel.graviticAcceleration.magnitude);
@@ -1405,7 +1522,7 @@ namespace BoosterLandingComputer
         // One control law rather than two, because two copies of a hover controller drift
         // apart the moment either is tuned.
         private double HoldStationAt(Vector3d pointPosition, double pointAltitude,
-            FlightCtrlState ctrl, bool enteringPhase)
+            Vector3d pointVelocity, FlightCtrlState ctrl, bool enteringPhase)
         {
             Vector3d waypointPosition = pointPosition;
             Vector3d vesselPosition = vessel.GetWorldPos3D();
@@ -1417,6 +1534,14 @@ namespace BoosterLandingComputer
             Vector3d lateralOffset = Vector3d.Exclude(radial, offset);
             Vector3d lateralVelocity = Vector3d.Exclude(radial, vessel.srf_velocity);
             double altitudeError = pointAltitude - vessel.altitude;
+
+            // The point's own motion, split the same way. Holding station over something that
+            // is itself moving means matching its velocity and closing the remaining offset on
+            // top of that -- not flying at where it is, which is a tail chase that settles at
+            // a standing error of the target's speed divided by the position gain. At the
+            // gains here that is eight metres for every metre per second the deck is making.
+            Vector3d pointLateralVelocity = Vector3d.Exclude(radial, pointVelocity);
+            double pointVerticalSpeed = Vector3d.Dot(pointVelocity, radial);
 
             // --- Vertical: command a rate toward the waypoint's altitude, then an acceleration
             // toward that rate. Clamped, because an unclamped proportional term a kilometre
@@ -1437,6 +1562,11 @@ namespace BoosterLandingComputer
                     / LandingBurnDecelSafetyMargin);
                 desiredVerticalSpeed = Math.Max(desiredVerticalSpeed, -arrestable);
             }
+            // Ride the deck's heave. Added after the arrest limit rather than before it: the
+            // limit is about what this vehicle can stop from, which is a fact about the
+            // vehicle, while matching a rising or falling point is a fact about the point.
+            desiredVerticalSpeed += pointVerticalSpeed;
+
             double verticalAccelCmd = ApproachVerticalKp * (desiredVerticalSpeed - vessel.verticalSpeed);
 
             // Never command downward thrust: the floor is free fall.
@@ -1452,6 +1582,12 @@ namespace BoosterLandingComputer
             {
                 desiredLateralVelocity *= ApproachMaxApproachSpeed / desiredSpeed;
             }
+
+            // The cap is on the closing rate, so the point's own velocity is added after it.
+            // Capping the sum would tell a vehicle chasing a barge already making way that it
+            // may not close at all, and the faster the barge the less it would be allowed to
+            // catch up -- the opposite of what the limit is for.
+            desiredLateralVelocity += pointLateralVelocity;
 
             Vector3d lateralThrustAccel = (desiredLateralVelocity - lateralVelocity) * ApproachLateralKd;
 
