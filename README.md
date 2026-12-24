@@ -148,6 +148,23 @@ the arm**. A catch point on the arms is a catch point that tracks the arms.
    Hold**. The booster then waits as long as it takes and descends when the
    tower says so, instead of both sides guessing.
 
+### Both arms, or neither
+
+Capture welds. `ModuleGrappleNode.Grapple` calls `Part.Couple`, which merges
+the two craft into one part tree and fixes the booster's pose at that instant.
+So on a two-armed tower the first pad to fire decides the angle, and the pad
+on the other arm -- a few centimetres or one physics tick behind -- is left
+holding nothing. The booster ends up hanging off one arm, and no force will
+settle it: it has stopped being a free body, so there is no contact left to
+even out.
+
+Set **Capture Group** to the same letter on both arms' pads. Grouped pads hold
+their capture open until every pad in the group is seated, then arm together in
+one physics frame. The part menu reads `A: 1/2 seated` while it waits.
+
+Leave it on **Capture alone** for a single pad or a droneship deck, where there
+is nothing to wait for.
+
 ### If the trigger never fires
 
 A tower only recognises a vehicle that is tracking one of **its own markers**.

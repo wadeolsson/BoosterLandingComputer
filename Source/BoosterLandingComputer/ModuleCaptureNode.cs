@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace BoosterLandingComputer
@@ -37,15 +38,131 @@ namespace BoosterLandingComputer
         [KSPField]
         public float captureOffset = 0.05f;
 
+        // Pads sharing a name capture together or not at all. Empty means capture as soon as
+        // this pad alone can, which is right for a single pad and wrong for a pair of arms.
+        //
+        // Capture welds: ModuleGrappleNode.Grapple calls Part.Couple, which merges the two
+        // craft into one part tree and fixes the booster's pose at that instant. So the first
+        // pad to fire decides the angle, and a pad on the far arm that was a few centimetres
+        // or one physics tick behind is left holding nothing -- there is no contact left for
+        // gravity to settle, because the booster has stopped being a free body. A booster hung
+        // off one arm is exactly that race, and the only place to fix it is before it is run.
+        [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Capture Group")]
+        [UI_ChooseOption(options = new[] { "None", "A", "B", "C", "D" },
+            display = new[] { "Capture alone", "Group A", "Group B", "Group C", "Group D" })]
+        public string captureGroup = "None";
+
         [KSPField(guiActive = true, guiActiveEditor = true, guiName = "Capture Node")]
         public string nodeReadout = "not built";
 
+        [KSPField(guiActive = true, guiName = "Group")]
+        public string groupReadout = "capturing alone";
+
+        private bool IsGrouped
+        {
+            get { return !string.IsNullOrEmpty(captureGroup) && captureGroup != "None"; }
+        }
+
         private Transform node;
+        private ModuleGrappleNode grapple;
+        private float armedRange = -1f;
+        private bool contact;
+
+        // Every grouped node in the scene. Small, and only walked while a group is waiting.
+        private static readonly List<ModuleCaptureNode> Grouped = new List<ModuleCaptureNode>();
 
         public override void OnStart(StartState state)
         {
             base.OnStart(state);
             BuildNode();
+
+            grapple = part.FindModuleImplementing<ModuleGrappleNode>();
+
+            if (!Grouped.Contains(this) && IsGrouped) Grouped.Add(this);
+
+            // Holding a pad open is just a capture range of zero: the stock test raycasts that
+            // far and tests nothing else first, so zero cannot hit, and the real value put back
+            // arms it again the same tick. No FSM state to fight, nothing persisted to undo if
+            // this module is removed.
+            if (HighLogic.LoadedSceneIsFlight && grapple != null
+                && IsGrouped)
+            {
+                armedRange = grapple.captureRange;
+                grapple.captureRange = 0f;
+                groupReadout = $"{captureGroup}: waiting";
+            }
+        }
+
+        private void OnDestroy()
+        {
+            Grouped.Remove(this);
+        }
+
+        private void FixedUpdate()
+        {
+            if (!HighLogic.LoadedSceneIsFlight) return;
+            if (armedRange < 0f || grapple == null || node == null) return;
+            if (vessel == null || vessel.packed) return;
+
+            contact = HasContact();
+
+            // Arm the whole group in one tick once every pad can reach. They then capture in
+            // the same physics frame, at a pose where both are seated -- and the second one
+            // coupling into what is by then its own vessel is fine, because the stock module
+            // has a same-vessel grapple path for exactly that.
+            int total = 0, ready = 0;
+            for (int i = 0; i < Grouped.Count; i++)
+            {
+                ModuleCaptureNode other = Grouped[i];
+                if (other == null || other.vessel != vessel) continue;
+                if (other.captureGroup != captureGroup) continue;
+                total++;
+                if (other.contact) ready++;
+            }
+
+            groupReadout = $"{captureGroup}: {ready}/{total} seated";
+
+            if (total > 0 && ready == total)
+            {
+                for (int i = 0; i < Grouped.Count; i++)
+                {
+                    ModuleCaptureNode other = Grouped[i];
+                    if (other == null || other.vessel != vessel) continue;
+                    if (other.captureGroup != captureGroup) continue;
+                    if (other.grapple != null && other.armedRange >= 0f)
+                    {
+                        other.grapple.captureRange = other.armedRange;
+                        other.armedRange = -1f;
+                    }
+                    other.groupReadout = $"{other.captureGroup}: all seated, capturing";
+                }
+            }
+        }
+
+        // The stock contact test, run without capturing. Copied from the disassembly rather
+        // than from the obvious reading of it, because two details are not obvious:
+        //
+        //     Physics.Raycast(nodeTransform.position,                 // origin, not offset
+        //                     nodeTransform.forward * captureRange,   // direction
+        //                     out hit, captureRange,
+        //                     LayerUtil.DefaultEquivalent)            // and a layer mask
+        //
+        // Starting the ray a range ahead of the node would skip the whole band where contact
+        // actually happens, and dropping the mask lets terrain take the hit the booster should
+        // have. Either one makes this test disagree with the capture it is gating, which is
+        // worse than not gating at all: the group would sit waiting while the pads stayed open.
+        private bool HasContact()
+        {
+            RaycastHit hit;
+            if (!Physics.Raycast(node.position, node.forward * armedRange, out hit,
+                    armedRange, LayerUtil.DefaultEquivalent)) return false;
+            if (hit.transform == null) return false;
+
+            Part other = hit.transform.GetComponentInParent<Part>();
+            if (other == null || other.vessel == null) return false;
+            if (other.vessel == vessel) return false;
+
+            return Vector3.Dot(node.forward, -hit.normal) > grapple.captureMinFwdDot;
         }
 
         // Also in the editor, so the readout is answerable before launch rather than after a
