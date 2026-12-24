@@ -1110,6 +1110,9 @@ namespace BoosterLandingComputer
                 RollFlipped = rollFlipped,
                 RollFlipCount = rollFlipCount,
                 RollCommandDegrees = rollCommandDegrees,
+                IsActiveVessel = vessel.isActiveVessel,
+                Packed = vessel.packed,
+                Controllable = vessel.IsControllable,
                 TargetSpeed = TrackedTargetVelocity().magnitude,
                 ClosingSpeed = (vessel.srf_velocity - TrackedTargetVelocity()).magnitude,
                 // Whether the vehicle is still flying is a fact the game already knows, and

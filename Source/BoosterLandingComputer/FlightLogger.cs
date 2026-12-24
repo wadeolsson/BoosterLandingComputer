@@ -44,6 +44,17 @@ namespace BoosterLandingComputer
         // that fails silently if the owning vessel is unloaded.
         public double TargetSpeed;
         public double ClosingSpeed;
+
+        // Whether the game was treating this vehicle as flyable at all.
+        //
+        // These exist for one specific failure: OnFlyByWire is invoked for every loaded vessel,
+        // but propagateControlUpdate -- the step that carries ctrlState to the engines -- is
+        // gated on isControllable. A booster with no powered command part therefore gets its
+        // guidance run and its throttle ignored, which from the outside looks exactly like a
+        // guidance bug. Logging all three turns that into a reading instead of a theory.
+        public bool IsActiveVessel;
+        public bool Packed;
+        public bool Controllable;
         public string Situation;
     }
 
@@ -73,7 +84,8 @@ namespace BoosterLandingComputer
                               "angularVelocity,dynamicPressureKpa,massTonnes,gravityAccel,maxThrustAccel," +
                               "remainingBurnSeconds,requiredBurnSeconds,rollAligning," +
                               "rollErrorDegrees,rollSignedDegrees,rollFlipped," +
-                              "rollFlipCount,rollCommandDegrees,targetSpeed,closingSpeed,situation");
+                              "rollFlipCount,rollCommandDegrees,targetSpeed,closingSpeed," +
+                              "active,packed,controllable,situation");
             writer.Flush();
             lastSampleUt = double.NegativeInfinity;
         }
@@ -95,7 +107,9 @@ namespace BoosterLandingComputer
                 s.RollAligning ? "1" : "0", s.RollErrorDegrees.ToString("F2"),
                 s.RollSignedDegrees.ToString("F2"), s.RollFlipped ? "1" : "0",
                 s.RollFlipCount.ToString(), s.RollCommandDegrees.ToString("F2"),
-                s.TargetSpeed.ToString("F2"), s.ClosingSpeed.ToString("F2"), s.Situation));
+                s.TargetSpeed.ToString("F2"), s.ClosingSpeed.ToString("F2"),
+                s.IsActiveVessel ? "1" : "0", s.Packed ? "1" : "0", s.Controllable ? "1" : "0",
+                s.Situation));
             writer.Flush();
         }
 
