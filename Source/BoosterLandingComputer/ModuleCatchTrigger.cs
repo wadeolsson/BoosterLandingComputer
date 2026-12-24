@@ -49,6 +49,22 @@ namespace BoosterLandingComputer
             Holding
         }
 
+        // Which vehicle this rule is about.
+        //
+        // A tower may be expecting more than one: two side boosters returning to one pad, or a
+        // second vehicle holding at a gate while the first is caught. They are told apart by
+        // the point each is flying to, so an arm pair that serves catch point 2 watches point
+        // 2 and ignores everything else. Left on "any", a rule behaves exactly as it did when
+        // there was no choice -- which is what a single-point tower wants.
+        [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Watches")]
+        [UI_ChooseOption(options = new[] { "0", "1", "2", "3", "4", "5", "6", "7", "8" },
+            display = new[] { "Any inbound vehicle", "Vehicle bound for point 1",
+                "Vehicle bound for point 2", "Vehicle bound for point 3",
+                "Vehicle bound for point 4", "Vehicle bound for point 5",
+                "Vehicle bound for point 6", "Vehicle bound for point 7",
+                "Vehicle bound for point 8" })]
+        public string watchPoint = "0";
+
         [KSPField(isPersistant = true, guiActiveEditor = true, guiName = "Fire When Below")]
         [UI_ChooseOption(options = new[] { "Holding", "TimeToContact", "Range", "Height", "Speed",
             "Inbound" },
@@ -88,6 +104,19 @@ namespace BoosterLandingComputer
         public bool hasFired = false;
 
         private bool conditionWasTrue;
+        private string inboundName = "";
+
+        // Zero means "any", matching CatchNet.AnyPoint. An unparseable value is treated the
+        // same way: a rule that cannot read its own setting should still fire on the traffic
+        // it can see rather than go silent.
+        private int WatchedPoint
+        {
+            get
+            {
+                int parsed;
+                return int.TryParse(watchPoint, out parsed) ? parsed : CatchNet.AnyPoint;
+            }
+        }
 
         private TriggerCondition Condition
         {
@@ -144,7 +173,7 @@ namespace BoosterLandingComputer
         [KSPEvent(guiActive = true, guiName = "Test Fire")]
         public void TestFire()
         {
-            Fire("test fire", CatchNet.FindInboundTo(vessel));
+            Fire("test fire", CatchNet.FindInboundTo(vessel, WatchedPoint));
         }
 
         private void FixedUpdate()
@@ -152,19 +181,15 @@ namespace BoosterLandingComputer
             if (!HighLogic.LoadedSceneIsFlight || vessel == null) return;
             if (vessel.packed) return;
 
-            ModuleFlightComputer inbound = CatchNet.FindInboundTo(vessel);
+            ModuleFlightComputer inbound = CatchNet.FindInboundTo(vessel, WatchedPoint);
             if (inbound == null)
             {
-                // Say which silence this is. "No traffic" covered both an empty sky and a
-                // booster inbound to somewhere else, and the second one is a setup mistake
-                // sitting in plain sight -- the vehicle is targeting a fixed coordinate, or
-                // another vessel's marker, so nothing on this tower will ever fire.
-                triggerReadout = hasFired ? "Fired"
-                    : CatchNet.TrafficElsewhere(vessel) ? "Not targeting this vessel"
-                    : "No traffic";
+                triggerReadout = DescribeSilence();
                 conditionWasTrue = false;
                 return;
             }
+
+            inboundName = inbound.vessel.vesselName;
 
             double measured;
             bool satisfied = Evaluate(inbound, out measured);
@@ -181,6 +206,23 @@ namespace BoosterLandingComputer
             }
 
             conditionWasTrue = satisfied;
+        }
+
+        // Which silence this is. Three of them look identical from the arm's point of view
+        // and call for three different responses: wait, go and fix the vehicle's target, or
+        // nothing at all because this rule serves a point no one is coming to.
+        private string DescribeSilence()
+        {
+            if (hasFired && !canRefire) return "Fired";
+
+            int watched = WatchedPoint;
+            if (CatchNet.TrafficToOtherPoint(vessel, watched))
+            {
+                return $"Traffic, but not to point {watched}";
+            }
+
+            if (CatchNet.TrafficElsewhere(vessel)) return "Not targeting this vessel";
+            return "No traffic";
         }
 
         private bool Evaluate(ModuleFlightComputer inbound, out double measured)
@@ -239,6 +281,11 @@ namespace BoosterLandingComputer
         private void UpdateReadout(double measured, bool satisfied)
         {
             string state = hasFired && !canRefire ? "fired" : satisfied ? "firing" : "armed";
+
+            // With more than one vehicle on the way, "armed" alone does not say which one this
+            // rule has latched onto, and that is exactly the thing worth checking before
+            // trusting two boosters to one tower.
+            if (CatchNet.CountInboundTo(vessel) > 1) state += $" ({inboundName})";
 
             if (Condition == TriggerCondition.Inbound)
             {
