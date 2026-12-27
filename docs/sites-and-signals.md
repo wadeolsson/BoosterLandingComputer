@@ -1,9 +1,11 @@
 # Build spec: Sites and Signals
 
-Revision 2. Revised against the source after milestone 0, and against the
-decisions taken on the propellant model, auto-arm and catch validation.
+Revision 3. Revised against the source after milestone 0, against the
+decisions taken on the propellant model, auto-arm and catch validation, and
+again after the physics-range and packing work.
 
-Changes from revision 1 are marked **[r2]** where they alter what gets built.
+Changes from revision 1 are marked **[r2]**, and from revision 2 **[r3]**,
+where they alter what gets built.
 
 ## 1. Goal
 
@@ -134,6 +136,39 @@ construction. Using part flightID as the holder identity is correct.
 
 Eight, in full: `Idle`, `Boostback`, `Coast`, `EntryBurn`, `Approach`,
 `LandingBurn`, `Capture`, `Touchdown`.
+
+### Loading, packing and deletion **[r3]**
+
+Both decisions measure `Vector3.Distance` from the **active vessel** to the
+other vessel, and both read the **other vessel's own** ranges, selected by
+**its own situation**.
+
+- `OrbitPhysicsManager::LateUpdate` compares against `pack` and `unpack`.
+- `Vessel::Update` compares against `unload` and `load`.
+- `Vessel::CheckKill` **destroys** a vessel outright when
+  `mainBody.GetPressure(altitude) > 1.0` kPa and the distance to the active
+  vessel is at or beyond `pack`. On Kerbin that is roughly the lower 25 km.
+
+Situations are assigned by `Vessel::updateSituation`. Two consequences the
+mod had to be fixed for, and both now are:
+
+- Anything above `CelestialBody.atmosphereDepth` -- 70 km on Kerbin -- is
+  `SUB_ORBITAL`, not `FLYING`. Stock subOrbital unloads at 15 km.
+- `Vessel::Initialize` starts a launched vessel at `PRELAUNCH`, and
+  `updateSituation` only promotes it to `LANDED` once `srfSpeed` exceeds
+  2.5 m/s. A tower that never moves can hold `PRELAUNCH` for its whole life,
+  whose stock pack range is 350 m.
+
+`PhysicsRangeManager` now extends `flying`, `landed`, `splashed`,
+`subOrbital` and `prelaunch` to unpack 50 km / pack 60 km / load 75 km /
+unload 100 km. `orbit` and `escaping` stay stock.
+
+`OnFlyByWire` fires for packed vessels -- `FeedInputFeed` invokes it before
+testing `packed` or `isControllable` -- so `ModuleFlightComputer` carries its
+own packed guard: no controls written, no phases or durations advanced, rows
+still logged with `packed=1`, and on unpack duration timers are pushed
+forward by the frozen interval while every rate estimate spanning it is
+discarded.
 
 ## 3. Rules that apply everywhere
 
@@ -401,6 +436,25 @@ cannot: both are PAW buttons.
   silent failure from section 2.
 - Before launch, warn if the booster has no command part of its own.
 
+## 9.1 Focus handoff **[r3]**
+
+Part of milestone 2. Auto-arm lets a booster fly itself; this is what keeps
+the game simulating it while it does.
+
+- Add an `autoFocusTower` toggle, **on by default when `autoArm` is on**.
+- After separation, cut the ship's throttle, then switch focus to the tower,
+  well before anything reaches 60 km.
+- **Warn** if the ship will fall back below the 1 kPa line before the catch
+  should be finished. Beyond `pack` from the active vessel and below that
+  line, `Vessel::CheckKill` deletes it -- the ship would not go on rails, it
+  would cease to exist.
+- **Warn** if a booster is heading beyond 60 km from the tower.
+- Return focus to the ship only once every booster on that site is caught,
+  landed or lost **and** slot states have settled.
+- If the ship is unloaded, switching back may reload the scene. Slots and
+  signals must survive that, so neither may live only in scene-local state.
+- The player can cancel the switch in either direction.
+
 ## 10. Triggers
 
 Extend `ModuleCatchTrigger`. Do not replace it.
@@ -492,7 +546,7 @@ Finish and test each milestone before starting the next. Commit after each.
 |---|---|---|
 | 0 | Read the code, answer the questions | Summary written **and** one booster has completed a full catch off-focus in game |
 | 1 | Slot allocator, signal store, trigger evaluator, propellant budget as plain C#, with unit tests | Section 13 unit tests pass |
-| 2 | Site fields, slots, assignment, new CatchNet lookups, auto-arm | Two boosters get different slots. Existing craft still catch |
+| 2 | Site fields, slots, assignment, new CatchNet lookups, auto-arm, focus handoff | Two boosters get different slots. Existing craft still catch |
 | 3 | Signals, waypoint waits, extended triggers | Test C passes |
 | 4 | Hold queue and Divert | Tests D and E pass |
 | 5 | UI, warnings, saving | Tests F and G pass |
