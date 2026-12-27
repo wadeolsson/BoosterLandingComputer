@@ -38,6 +38,26 @@ namespace BoosterLandingComputer
             Extend(vessel.vesselRanges.flying);
             Extend(vessel.vesselRanges.landed);
             Extend(vessel.vesselRanges.splashed);
+
+            // Vessel::updateSituation calls anything above the body's atmosphereDepth
+            // SUB_ORBITAL, which on Kerbin is 70km -- so a booster that separates high is in
+            // this situation for the whole early part of its return, not FLYING. Stock
+            // subOrbital ranges are unload 15000 / pack 10000, so without this the booster
+            // would unload at 15km of separation from the player regardless of how far the
+            // flying ranges were extended. Left unextended this is invisible on a low hop,
+            // where the whole flight stays below 70km, and fatal on a realistic ascent.
+            Extend(vessel.vesselRanges.subOrbital);
+
+            // A vessel launched from a pad starts PRELAUNCH (Vessel::Initialize) and
+            // updateSituation only promotes it to LANDED once srfSpeed exceeds 2.5 m/s. A
+            // tower is built to sit still, so it can hold PRELAUNCH for its entire life --
+            // whose stock pack range is 350m. Whether a given tower bumped hard enough on
+            // spawn to become LANDED is luck, and a catch should not depend on it.
+            Extend(vessel.vesselRanges.prelaunch);
+
+            // orbit and escaping are deliberately left stock: nothing this mod controls is
+            // doing either while it needs physics, and widening them would keep unrelated
+            // craft loaded.
         }
 
         // Checked by walking the parts rather than with FindPartModulesImplementing, which

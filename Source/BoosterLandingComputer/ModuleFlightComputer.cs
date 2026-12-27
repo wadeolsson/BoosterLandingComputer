@@ -113,6 +113,9 @@ namespace BoosterLandingComputer
         private string routeSource = "";
         private double holdStartedAt = -1.0;
         private bool holdReleased;
+        private bool wasPacked;
+        private double packedSince = -1.0;
+        private bool packedLogWarned;
         private LandingPoint activeWaypoint;
         private readonly List<LandingPoint> markerScratch = new List<LandingPoint>();
 
@@ -357,6 +360,9 @@ namespace BoosterLandingComputer
             rollMeasuredAt = -1.0;
             rollLastSignedDegrees = 0.0;
             rollCommandDegrees = 0.0;
+            wasPacked = false;
+            packedSince = -1.0;
+            packedLogWarned = false;
             vessel.OnFlyByWire += GuidanceUpdate;
             logger.Open(vessel.vesselName);
             UpdateButtonStates();
@@ -1003,9 +1009,85 @@ namespace BoosterLandingComputer
             Events["StopComputer"].active = computerActive;
         }
 
+        // Universal time runs on while a vessel is on rails, so every stored timestamp is
+        // older on resume than the vehicle's own experience of the flight. Two kinds of state
+        // care, and they want opposite treatment.
+        private void ResumeFromPacked(FlightCtrlState ctrl)
+        {
+            double now = Planetarium.GetUniversalTime();
+            double frozen = packedSince >= 0.0 ? Math.Max(0.0, now - packedSince) : 0.0;
+            wasPacked = false;
+            packedSince = -1.0;
+
+            // Durations the vehicle is meant to have spent doing something are pushed forward
+            // by the frozen interval, so they measure flying time rather than wall time. A
+            // 30-second hold interrupted by a two-minute pack is not already over.
+            if (holdStartedAt >= 0.0) holdStartedAt += frozen;
+            if (boostbackBurnStartTime > 0.0) boostbackBurnStartTime += frozen;
+
+            // Rate estimates are the opposite case: each divides a difference between two
+            // samples by the time between them, and the sample from before the pack describes
+            // a vehicle that has since been teleported along its orbit. Shifting those
+            // timestamps would produce a confident, wrong derivative; discarding them costs
+            // one tick of estimate and is honest.
+            ForgetTrackedTargetVelocity();
+            rollMeasuredAt = -1.0;
+            lastUtForDrag = -1.0;
+            lastHorizontalSpeedForDrag = -1.0;
+            activeEnginesUt = double.NegativeInfinity;
+
+            // The throttle rate limiter ramps from the last value this module commanded. After
+            // a pack that value is a claim about an engine the game was not running, so it is
+            // re-seeded from the throttle the vehicle actually has.
+            lastCommandedThrottle = ctrl.mainThrottle;
+
+            // lastPhase is left alone on purpose. Re-entering the current phase would re-run
+            // its entry actions -- redeploying gear, re-posting messages -- for an event that
+            // is not a phase change. The phase simply continues.
+        }
+
         private void GuidanceUpdate(FlightCtrlState ctrl)
         {
             if (!computerActive || vessel == null) return;
+
+            // OnFlyByWire fires for every loaded vessel whether or not it is packed:
+            // Vessel::FeedInputFeed invokes the autopilot and fly-by-wire callbacks before it
+            // checks `packed` or `isControllable`. So without this guard the guidance keeps
+            // running on a vessel that is on rails -- reading frozen physics, differentiating
+            // across stalled time, and writing a throttle into a FlightCtrlState that
+            // propagateControlUpdate will never deliver. None of it reaches the vehicle, but
+            // all of it corrupts the computer's own state, and the log fills with rows that
+            // look like a flight and are not.
+            //
+            // Rows are still written while packed, with packed=1, because the gap in the log
+            // is the evidence: it is how a review tells "the guidance made a bad call" apart
+            // from "the game stopped simulating the vehicle".
+            if (vessel.packed)
+            {
+                if (!wasPacked)
+                {
+                    wasPacked = true;
+                    packedSince = Planetarium.GetUniversalTime();
+                }
+
+                // Deliberately not the outer catch: a failure to log while on rails must not
+                // shut the computer down, because it will be needed again on unpack.
+                try
+                {
+                    LogTelemetry(lastCommandedThrottle);
+                }
+                catch (Exception e)
+                {
+                    if (!packedLogWarned)
+                    {
+                        packedLogWarned = true;
+                        Debug.LogWarning("[BLC] Could not log while packed: " + e.Message);
+                    }
+                }
+                return;
+            }
+
+            if (wasPacked) ResumeFromPacked(ctrl);
 
             try
             {
